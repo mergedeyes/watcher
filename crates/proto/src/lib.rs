@@ -1,6 +1,8 @@
 //! The protocol between nodes and their hub: gRPC over mutual TLS, defined
 //! in `proto/link.proto`, plus the join token both sides read.
 
+mod state;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
@@ -14,6 +16,7 @@ pub mod link {
 }
 
 pub use link::*;
+pub use state::state_type;
 
 /// The name in the hub's certificate. Nodes check the certificate against
 /// this name, whatever address they dial, since the hub's own CA issued it.

@@ -5,12 +5,14 @@
 //! Its key and certificates live in `data_dir/node/`. They are read again
 //! for every connection, so joining again takes effect without a restart.
 //! The last checks from the hub are kept there too, so that a node that
-//! starts while the hub is unreachable still runs them, and results wait
-//! in `spool/` until the hub has stored them.
+//! starts while the hub is unreachable still runs them, and so are the
+//! states of the services. Results wait in `spool/` until the hub has
+//! stored them.
 
 mod jobs;
 mod outbox;
 mod results;
+mod states;
 mod tls;
 
 pub use jobs::jobs;
@@ -23,7 +25,7 @@ use prost::Message;
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use std::collections::HashMap;
+use states::States;
 use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::future::Future;
@@ -55,6 +57,8 @@ const CERT: &str = "cert.pem";
 const CA: &str = "ca.pem";
 /// The last [`Config`] from the hub, encoded.
 const CONFIG: &str = "config.pb";
+/// The last state of every service.
+const STATES: &str = "states.pb";
 /// Results the hub doesn't have yet.
 const SPOOL: &str = "spool";
 /// Disk space for them, the same as a sink's default. Beyond it, the oldest
@@ -185,13 +189,15 @@ pub async fn join(url: &str, token: &JoinToken, data_dir: &Path) -> Result<Joine
     let dir = files_dir(data_dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let replaced = joined(data_dir);
-    // Checks from an earlier hub or name are not this node's.
-    match std::fs::remove_file(dir.join(CONFIG)) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            return Err(err)
-                .with_context(|| format!("cannot remove {}", dir.join(CONFIG).display()));
+    // Checks and states from an earlier hub or name are not this node's.
+    for name in [CONFIG, STATES] {
+        match std::fs::remove_file(dir.join(name)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(err)
+                    .with_context(|| format!("cannot remove {}", dir.join(name).display()));
+            }
+            _ => {}
         }
-        _ => {}
     }
     // The certificate goes last: it is what marks the node as joined.
     write(&dir.join(KEY), key.serialize_pem().as_bytes(), true)?;
@@ -236,6 +242,14 @@ fn stored_config(data_dir: &Path) -> Config {
     })
 }
 
+/// A running node.
+struct Node<'a> {
+    settings: &'a Settings,
+    control: mpsc::Sender<Control>,
+    outbox: Outbox,
+    states: States,
+}
+
 /// The TLS settings for a session, from the files of `join`.
 fn session_tls(data_dir: &Path) -> Result<Arc<rustls::ClientConfig>> {
     let dir = files_dir(data_dir);
@@ -257,15 +271,8 @@ fn session_tls(data_dir: &Path) -> Result<Arc<rustls::ClientConfig>> {
 
 /// One session with the hub, until either side ends it. Sets `connected`
 /// once the hub has welcomed the node.
-async fn session(
-    host: &str,
-    port: u16,
-    settings: &Settings,
-    control: &mpsc::Sender<Control>,
-    outbox: &Outbox,
-    connected: &mut bool,
-) -> Result<()> {
-    let tls = session_tls(&settings.data_dir)?;
+async fn session(host: &str, port: u16, node: &Node<'_>, connected: &mut bool) -> Result<()> {
+    let tls = session_tls(&node.settings.data_dir)?;
     let url = hub_url(host, port);
     let channel = channel(host, port, tls)
         .await
@@ -274,7 +281,7 @@ async fn session(
     let hello = NodeMessage {
         kind: Some(node_message::Kind::Hello(Hello {
             version: VERSION.into(),
-            hostname: settings.hostname.clone(),
+            hostname: node.settings.hostname.clone(),
         })),
     };
     tx.send(hello).await.expect("the receiver is still here");
@@ -301,10 +308,10 @@ async fn session(
         None => bail!("the hub closed the connection right away"),
     };
     tokio::select! {
-        result = receive(&mut inbound, settings, control, outbox) => {
+        result = receive(&mut inbound, node) => {
             result?.map_err(|status| ended(status, &url))
         }
-        result = outbox.send(acked, &tx) => result,
+        result = node.outbox.send(acked, &tx) => result,
     }
 }
 
@@ -312,9 +319,7 @@ async fn session(
 /// the connection's.
 async fn receive(
     inbound: &mut Streaming<HubMessage>,
-    settings: &Settings,
-    control: &mpsc::Sender<Control>,
-    outbox: &Outbox,
+    node: &Node<'_>,
 ) -> Result<Result<(), Status>> {
     loop {
         let message = match inbound.message().await {
@@ -323,16 +328,18 @@ async fn receive(
             Err(status) => return Ok(Err(status)),
         };
         match message.kind {
-            Some(hub_message::Kind::Ack(ack)) => outbox.ack(ack.seq),
-            Some(hub_message::Kind::Config(config)) => {
+            Some(hub_message::Kind::Ack(ack)) => node.outbox.ack(ack.seq),
+            Some(hub_message::Kind::Config(mut config)) => {
                 info!("the hub sent {} checks", config.jobs.len());
-                let path = files_dir(&settings.data_dir).join(CONFIG);
+                let states = node.states.reload(&mut config);
+                let path = files_dir(&node.settings.data_dir).join(CONFIG);
                 // Commands may hold passwords, so only the owner reads it.
                 if let Err(err) = write(&path, &config.encode_to_vec(), true) {
                     warn!("{err:#}; after a restart, checks wait for the hub");
                 }
-                let jobs = jobs(config, &settings.path);
-                if control.send(Control::Reload(jobs)).await.is_err() {
+                let jobs = jobs(config, &node.settings.path);
+                let reload = Control::Reload { jobs, states };
+                if node.control.send(reload).await.is_err() {
                     bail!("the scheduler is not running");
                 }
             }
@@ -363,21 +370,29 @@ pub async fn run(
     if outbox.pending() > 0 {
         info!("{} results from before wait for the hub", outbox.pending());
     }
+    let states = States::load(files_dir(&settings.data_dir).join(STATES));
     // Secrets stay on the hub for now, so checks that need one fail.
     let pool = Pool::unavailable("checks on nodes can't use secrets yet");
     let (control, control_rx) = mpsc::channel(64);
     let (events_tx, mut events) = mpsc::channel(256);
     let scheduler = tokio::spawn(schedule(
         jobs(stored, &settings.path),
-        HashMap::new(),
+        states.all(),
         settings.max_concurrent,
         Arc::new(pool),
         control_rx,
         events_tx,
     ));
 
-    let link = keep_link(&host, port, settings, &control, &outbox);
+    let node = Node {
+        settings,
+        control,
+        outbox,
+        states,
+    };
+    let link = keep_link(&host, port, &node);
     tokio::pin!(link, shutdown);
+    let mut save = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
             never = &mut link => match never {},
@@ -388,8 +403,9 @@ pub async fn run(
                 {
                     batch.push(event);
                 }
-                keep(batch, &outbox, &mut on_event);
+                keep(batch, &node, &mut on_event);
             }
+            _ = save.tick() => node.states.save_if_due(),
             () = &mut shutdown => break,
         }
     }
@@ -398,12 +414,14 @@ pub async fn run(
     while let Ok(event) = events.try_recv() {
         rest.push(event);
     }
-    keep(rest, &outbox, &mut on_event);
+    keep(rest, &node, &mut on_event);
+    node.states.save();
     Ok(())
 }
 
-/// Passes on results and puts them in line for the hub.
-fn keep(events: Vec<Event>, outbox: &Outbox, on_event: &mut impl FnMut(&Event)) {
+/// Passes on results, puts them in line for the hub and remembers the
+/// states they led to.
+fn keep(events: Vec<Event>, node: &Node<'_>, on_event: &mut impl FnMut(&Event)) {
     let records: Vec<Record> = events
         .into_iter()
         .map(|event| {
@@ -420,22 +438,18 @@ fn keep(events: Vec<Event>, outbox: &Outbox, on_event: &mut impl FnMut(&Event)) 
             }
         })
         .collect();
-    outbox.append(&records);
+    node.outbox.append(&records);
+    node.states.update(&records);
+    node.states.save_if_due();
 }
 
 /// Keeps a session with the hub open, connecting again after each drop.
 /// Never returns.
-async fn keep_link(
-    host: &str,
-    port: u16,
-    settings: &Settings,
-    control: &mpsc::Sender<Control>,
-    outbox: &Outbox,
-) -> Infallible {
+async fn keep_link(host: &str, port: u16, node: &Node<'_>) -> Infallible {
     let mut wait = FIRST_RETRY;
     loop {
         let mut connected = false;
-        match session(host, port, settings, control, outbox, &mut connected).await {
+        match session(host, port, node, &mut connected).await {
             Ok(()) => info!("the hub closed the connection"),
             Err(err) => warn!("{err:#}"),
         }

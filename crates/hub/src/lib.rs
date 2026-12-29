@@ -272,6 +272,19 @@ impl Hub {
             .clone()
     }
 
+    /// The states of services on hosts whose node is `wanted`, by
+    /// `host/service`, for whoever runs their checks next.
+    pub fn node_states(&self, wanted: impl Fn(&str) -> bool) -> HashMap<String, ServiceState> {
+        let live = self.read();
+        let config = &live.config;
+        config
+            .services
+            .iter()
+            .filter(|s| config.host(s).node.as_deref().is_some_and(&wanted))
+            .filter_map(|s| Some((s.id.clone(), live.services.get(&s.id)?.state.clone())))
+            .collect()
+    }
+
     /// Installs a reloaded configuration and drops state of services that
     /// are gone.
     pub fn set_config(&self, config: Arc<Config>) {

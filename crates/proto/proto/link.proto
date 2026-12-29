@@ -74,6 +74,20 @@ message Welcome {
 // stops. Sent after Welcome and again whenever they change.
 message Config {
   repeated Job jobs = 1;
+  // The last states the hub knows of these services, for a node that
+  // doesn't have them: they ran elsewhere before, or the node is new.
+  repeated KnownState states = 2;
+}
+
+message KnownState {
+  // `host/service`.
+  string service = 1;
+  ServiceState state = 2;
+}
+
+// Not sent: how the node keeps its states on disk.
+message States {
+  repeated KnownState states = 1;
 }
 
 // A check of one service, with everything the node needs to run it: macros

@@ -102,7 +102,12 @@ impl Event {
 #[derive(Debug)]
 pub enum Control {
     /// Replace the job list.
-    Reload(Vec<Job>),
+    Reload {
+        jobs: Vec<Job>,
+        /// States to continue from, by job id, of jobs that ran elsewhere.
+        /// Where this scheduler has a newer state, that one stays.
+        states: HashMap<String, ServiceState>,
+    },
     /// A result produced elsewhere, e.g. a passive check posted to the API.
     /// It is evaluated with the job's format and thresholds. The reply gets
     /// the resulting event, or `None` if there is no such job.
@@ -236,8 +241,8 @@ pub async fn schedule(
             }
             Some(done) = done_rx.recv() => complete(&mut slots, &mut queue, done),
             msg = control.recv(), if control_open => match msg {
-                Some(Control::Reload(jobs)) => {
-                    replace_jobs(&mut slots, &mut queue, jobs, &mut HashMap::new());
+                Some(Control::Reload { jobs, mut states }) => {
+                    replace_jobs(&mut slots, &mut queue, jobs, &mut states);
                     None
                 }
                 Some(Control::Submit { id, output, reply }) => {
@@ -397,11 +402,12 @@ fn expire(slots: &mut HashMap<String, Slot>, queue: &mut Queue, id: &str) -> Opt
 }
 
 /// Installs a new job list, keeping state and timing of jobs that stay.
+/// `states` are for jobs without a state, or with an older one.
 fn replace_jobs(
     slots: &mut HashMap<String, Slot>,
     queue: &mut Queue,
     jobs: Vec<Job>,
-    initial: &mut HashMap<String, ServiceState>,
+    states: &mut HashMap<String, ServiceState>,
 ) {
     let mut old = std::mem::take(slots);
     for job in jobs {
@@ -411,6 +417,14 @@ fn replace_jobs(
                 let timing_changed = slot.job.interval != job.interval
                     || slot.job.freshness != job.freshness
                     || slot.job.command.is_some() != job.command.is_some();
+                if let Some(state) = states.remove(&job.id)
+                    && slot
+                        .state
+                        .as_ref()
+                        .is_none_or(|own| own.last_check < state.last_check)
+                {
+                    slot.state = Some(state);
+                }
                 slot.job = job;
                 if timing_changed && !slot.running {
                     let due = first_due(&slot.job);
@@ -420,7 +434,7 @@ fn replace_jobs(
             }
             None => {
                 let mut slot = Slot {
-                    state: initial.remove(&job.id),
+                    state: states.remove(&job.id),
                     due: None,
                     running: false,
                     job,
@@ -507,6 +521,50 @@ mod tests {
         let i = Duration::from_secs(60);
         assert_eq!(spread("a/b", i), spread("a/b", i));
         assert!(spread("a/b", i) < i);
+    }
+
+    /// Jobs that ran elsewhere go on from their state there, unless the
+    /// scheduler's own is newer.
+    #[tokio::test]
+    async fn reload_takes_newer_states() {
+        let (control, control_rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(16);
+        tokio::spawn(schedule(
+            vec![job("h/own", "exit 2", 100)],
+            HashMap::new(),
+            4,
+            no_ssh(),
+            control_rx,
+            tx,
+        ));
+        // Confirmed after three attempts.
+        let own = collect(&mut rx, 3).await.pop().unwrap().state;
+        let since = SystemTime::now() - Duration::from_secs(3600);
+        let known = |last_check| ServiceState {
+            last_check,
+            last_change: since,
+            last_hard_change: since,
+            ..own.clone()
+        };
+        let jobs = ["h/own", "h/moved"].map(|id| job(id, "exit 2", 100));
+        let states = [("h/own", known(since)), ("h/moved", known(since))];
+        let reload = Control::Reload {
+            jobs: jobs.into(),
+            states: states.map(|(id, s)| (id.to_string(), s)).into(),
+        };
+        control.send(reload).await.unwrap();
+
+        let mut moved = None;
+        while moved.is_none() {
+            let event = collect(&mut rx, 1).await.remove(0);
+            match event.id.as_str() {
+                "h/own" => assert_eq!(event.state.last_change, own.last_change),
+                _ => moved = Some(event),
+            }
+        }
+        let moved = moved.unwrap();
+        assert_eq!(moved.change, None, "a known problem isn't news");
+        assert_eq!(moved.state.last_change, since);
     }
 
     /// Late results notify what they lead to.
@@ -785,7 +843,10 @@ mod tests {
         assert!(first[0].change.is_some());
 
         reload_tx
-            .send(Control::Reload(vec![a, job("h/b", "exit 1", 100)]))
+            .send(Control::Reload {
+                jobs: vec![a, job("h/b", "exit 1", 100)],
+                states: HashMap::new(),
+            })
             .await
             .unwrap();
         let events = collect(&mut rx, 6).await;
@@ -798,7 +859,11 @@ mod tests {
                 .all(|e| e.change.is_none())
         );
 
-        reload_tx.send(Control::Reload(vec![])).await.unwrap();
+        let none = Control::Reload {
+            jobs: vec![],
+            states: HashMap::new(),
+        };
+        reload_tx.send(none).await.unwrap();
         // Drain what was in flight, then nothing more arrives.
         while tokio::time::timeout(Duration::from_millis(300), rx.recv())
             .await

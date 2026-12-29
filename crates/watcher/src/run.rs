@@ -574,9 +574,15 @@ impl Running<'_> {
             return Err(format!("cannot update the database: {err:#}"));
         }
         info!("reloaded: {} services", config.services.len());
+        // Hosts that come back from a node go on from their state there.
+        let states = match self.nodes {
+            true => self.hub.node_states(|_| true),
+            false => HashMap::new(),
+        };
+        let jobs = jobs(&config, self.check_dirs, self.nodes);
         if self
             .control
-            .send(Control::Reload(jobs(&config, self.check_dirs, self.nodes)))
+            .send(Control::Reload { jobs, states })
             .await
             .is_err()
         {

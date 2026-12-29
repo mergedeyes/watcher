@@ -4,14 +4,13 @@
 use crate::Hub;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tonic::Status;
 use tracing::warn;
 use watcher_config::Config;
 use watcher_core::{
-    CheckResult, FLAP_WINDOW, FlapHistory, Format, Metric, MetricResult, ServiceState, State,
-    StateChange, StateType, Threshold, Unit,
+    CheckResult, Format, Metric, MetricResult, State, StateChange, StateType, Threshold, Unit,
 };
 use watcher_proto as proto;
 use watcher_store::{Record, SeriesCache, Store};
@@ -230,7 +229,7 @@ fn record(config: &Config, node: &str, r: proto::Record) -> Result<Option<Record
                 .map(metric)
                 .collect::<Result<_, _>>()?,
         },
-        state: state(r.state.ok_or("no state")?),
+        state: r.state.ok_or("no state")?.into(),
         change: match r.change {
             Some(c) => Some(StateChange {
                 from: c.from.map(state_and_type),
@@ -266,36 +265,8 @@ fn metric(m: proto::Metric) -> Result<MetricResult, String> {
     })
 }
 
-fn state(s: proto::ServiceState) -> ServiceState {
-    ServiceState {
-        state: State::from_exit_code(s.state),
-        state_type: state_type(s.hard),
-        attempt: s.attempt.max(1),
-        last_check: time(s.last_check_ns),
-        last_change: time(s.last_change_ns),
-        last_hard_change: time(s.last_hard_change_ns),
-        history: FlapHistory {
-            // Two bits per state; more don't fit the database's column.
-            bits: s.history & ((1 << (2 * FLAP_WINDOW)) - 1),
-            len: s.history_len.min(FLAP_WINDOW.into()) as u8,
-        },
-        flapping: s.flapping,
-    }
-}
-
 fn state_and_type(s: proto::StateAndType) -> (State, StateType) {
-    (State::from_exit_code(s.state), state_type(s.hard))
-}
-
-fn state_type(hard: bool) -> StateType {
-    match hard {
-        true => StateType::Hard,
-        false => StateType::Soft,
-    }
-}
-
-fn time(ns: i64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_nanos(ns.max(0) as u64)
+    (State::from_exit_code(s.state), proto::state_type(s.hard))
 }
 
 #[cfg(test)]

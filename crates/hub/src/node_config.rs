@@ -10,7 +10,7 @@ use watcher_exec::{Builtin, CommandLine};
 use watcher_proto as proto;
 use watcher_proto::job::Command;
 
-/// The checks of the hosts with `node = "<node>"`.
+/// The checks of the hosts with `node = "<node>"`, without their states.
 pub fn node_config(config: &Config, node: &str) -> proto::Config {
     let jobs = config
         .services
@@ -18,7 +18,10 @@ pub fn node_config(config: &Config, node: &str) -> proto::Config {
         .filter(|s| config.host(s).node.as_deref() == Some(node))
         .map(|s| job(config, s))
         .collect();
-    proto::Config { jobs }
+    proto::Config {
+        jobs,
+        states: Vec::new(),
+    }
 }
 
 fn job(config: &Config, service: &Service) -> proto::Job {

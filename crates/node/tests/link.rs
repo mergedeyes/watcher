@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tower::ServiceExt;
 use watcher_config::{CheckDirs, Config, load_dir};
+use watcher_core::{Format, RawOutput, ServiceState, State, StateType, Termination, evaluate};
 use watcher_exec::scheduler::Event;
 use watcher_hub::ca::Ca;
 use watcher_hub::{
@@ -650,6 +651,88 @@ services = ["app"]
             .unwrap();
     let stored = samples(&store).await;
     assert_eq!(distinct, stored, "a sample was stored twice");
+    for dir in [hub_dir, node_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// An open problem stays one when a node starts without having seen it: the
+/// hub tells a new machine, and a restarted one remembers it.
+#[tokio::test]
+async fn known_problems_are_not_found_again() {
+    let Some(url) = database("states").await else {
+        eprintln!("skipped: set WATCHER_TEST_POSTGRES_URL");
+        return;
+    };
+    let store = Arc::new(Store::connect(&url).await.unwrap());
+    let (hub_dir, node_dir) = (temp_dir("states-hub"), temp_dir("states-node"));
+    let ca = Arc::new(Ca::open_or_create(&hub_dir).unwrap());
+    let config = config(
+        r#"
+[service.app]
+command = "sh -c 'echo broken; exit 2'"
+interval = "1s"
+max_attempts = 3
+
+[[host]]
+name = "remote"
+address = "192.0.2.1"
+node = "site-a"
+host_check = false
+services = ["app"]
+"#,
+    );
+    let mut running = start_hub(config, &store, &ca, 0).await;
+    // Broken for an hour, as the hub knows from an earlier machine.
+    let since = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let (mut state, _) = ServiceState::first(State::Critical, 1, false, since);
+    state.attempt = 3;
+    let output = RawOutput {
+        termination: Termination::Exited(2),
+        stdout: "broken".into(),
+        stderr: String::new(),
+    };
+    running.hub.record(&Event {
+        id: "remote/app".into(),
+        result: evaluate(&output, Format::Nagios, &Default::default()),
+        duration: Duration::ZERO,
+        state,
+        change: None,
+        flap: None,
+    });
+    assert!(running.hub.node_states(|n| n == "site-b").is_empty());
+
+    let (token, _) = new_join_token(&store, &ca, "site-a", false).await.unwrap();
+    watcher_node::join(&running.hub_url, &token, &node_dir)
+        .await
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stop = recording(&running.hub_url, &node_dir, &seen);
+    let (records, _) = collect(&mut running.live, 2).await;
+    let still_broken = |r: &Record| {
+        assert_eq!(r.change, None, "{r:?}");
+        assert_eq!(r.state.state_type, StateType::Hard);
+        assert_eq!(r.state.last_hard_change, since);
+    };
+    records.iter().for_each(still_broken);
+
+    // The machine restarts while the hub is away.
+    let _ = stop.send(());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    running.server.abort();
+    let _ = running.server.await;
+    let before = seen.lock().unwrap().len();
+    let stop = recording(&running.hub_url, &node_dir, &seen);
+    for _ in 0..100 {
+        if seen.lock().unwrap().len() >= before + 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = stop.send(());
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() >= before + 2);
+    seen.iter().for_each(still_broken);
     for dir in [hub_dir, node_dir] {
         let _ = std::fs::remove_dir_all(dir);
     }

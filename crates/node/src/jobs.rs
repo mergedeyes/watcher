@@ -141,7 +141,10 @@ mod tests {
     use super::*;
 
     fn run(job: proto::Job) -> Job {
-        let config = proto::Config { jobs: vec![job] };
+        let config = proto::Config {
+            jobs: vec![job],
+            ..Default::default()
+        };
         jobs(config, &Arc::from(OsStr::new("/bin"))).remove(0)
     }
 

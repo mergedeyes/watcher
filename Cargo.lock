@@ -4773,6 +4773,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "watcher-core",
 ]
 
 [[package]]

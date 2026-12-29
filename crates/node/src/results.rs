@@ -1,7 +1,6 @@
 //! Results as the link carries them.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-use watcher_core::{Format, MetricResult, ServiceState, State, StateType};
+use watcher_core::{Format, MetricResult, State, StateType};
 use watcher_proto as proto;
 use watcher_store::Record;
 
@@ -27,7 +26,7 @@ pub fn to_proto(seq: u64, record: &Record) -> proto::Record {
             .into()
         }),
         metrics: r.metrics.iter().map(metric).collect(),
-        state: Some(state(&record.state)),
+        state: Some((&record.state).into()),
         change: record.change.map(|c| proto::StateChange {
             from: c.from.map(state_and_type),
             to: Some(state_and_type(c.to)),
@@ -54,29 +53,9 @@ fn metric(m: &MetricResult) -> proto::Metric {
     }
 }
 
-fn state(s: &ServiceState) -> proto::ServiceState {
-    proto::ServiceState {
-        state: s.state.exit_code(),
-        hard: s.state_type == StateType::Hard,
-        attempt: s.attempt,
-        last_check_ns: nanos(s.last_check),
-        last_change_ns: nanos(s.last_change),
-        last_hard_change_ns: nanos(s.last_hard_change),
-        history: s.history.bits,
-        history_len: s.history.len.into(),
-        flapping: s.flapping,
-    }
-}
-
 fn state_and_type((state, state_type): (State, StateType)) -> proto::StateAndType {
     proto::StateAndType {
         state: state.exit_code(),
         hard: state_type == StateType::Hard,
     }
-}
-
-/// Times before 1970 (a machine without a clock) count as 1970.
-fn nanos(t: SystemTime) -> i64 {
-    let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
 }

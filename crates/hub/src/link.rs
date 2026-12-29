@@ -20,8 +20,8 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{info, warn};
 use watcher_proto::link_server::{Link, LinkServer};
 use watcher_proto::{
-    HubMessage, JoinReply, JoinRequest, JoinToken, NodeMessage, Welcome, fingerprint, hub_message,
-    node_message,
+    Config, HubMessage, JoinReply, JoinRequest, JoinToken, KnownState, NodeMessage, Welcome,
+    fingerprint, hub_message, node_message,
 };
 use watcher_store::Store;
 
@@ -147,8 +147,16 @@ async fn send_config(hub: &Hub, name: &str, tx: &mpsc::Sender<Result<HubMessage,
         let config = node_config(&hub.config(), name);
         if sent.as_ref() != Some(&config) {
             info!("sending node {name} its {} checks", config.jobs.len());
+            let states = hub.node_states(|node| node == name).into_iter();
+            let states = states.map(|(service, state)| KnownState {
+                service,
+                state: Some((&state).into()),
+            });
             let message = HubMessage {
-                kind: Some(hub_message::Kind::Config(config.clone())),
+                kind: Some(hub_message::Kind::Config(Config {
+                    states: states.collect(),
+                    ..config.clone()
+                })),
             };
             if tx.send(Ok(message)).await.is_err() {
                 return;
