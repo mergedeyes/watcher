@@ -36,8 +36,10 @@ pub(crate) fn split_number(s: &str) -> Option<(f64, &str)> {
             i = j;
         }
     }
-    let value = s[..i].replace(',', ".").parse().ok()?;
-    Some((value, &s[i..]))
+    let value: f64 = s[..i].replace(',', ".").parse().ok()?;
+    // `1e999` parses as infinity, which is no measurement and which JSON
+    // can't hold.
+    value.is_finite().then_some((value, &s[i..]))
 }
 
 /// Parses `s` as a number, rejecting anything after it.
@@ -62,6 +64,7 @@ mod tests {
         assert_eq!(split_number("3events"), Some((3.0, "events")));
         assert_eq!(split_number("U"), None);
         assert_eq!(split_number("-"), None);
+        assert_eq!(split_number("1e999"), None);
     }
 
     #[test]

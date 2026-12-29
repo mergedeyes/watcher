@@ -160,7 +160,9 @@ impl Spool {
         Ok(dropped)
     }
 
-    /// Up to `max` unacknowledged records, oldest first.
+    /// Up to `max` unacknowledged records, oldest first. A record that
+    /// can't be read is skipped: it would never get any better, and would
+    /// hold up all that follow.
     pub fn read<T: DeserializeOwned>(&self, max: usize) -> io::Result<Vec<(u64, T)>> {
         let mut out = Vec::new();
         for segment in self.segments.iter().filter(|s| s.last > self.acked) {
@@ -176,8 +178,16 @@ impl Spool {
                 if seq <= self.acked {
                     continue;
                 }
-                let record = serde_json::from_str(json).map_err(io::Error::other)?;
-                out.push((seq, record));
+                match serde_json::from_str(json) {
+                    Ok(record) => out.push((seq, record)),
+                    Err(err) => {
+                        tracing::warn!(
+                            "skipping unreadable record {seq} in {}: {err}",
+                            segment.path.display()
+                        );
+                        continue;
+                    }
+                }
                 if out.len() >= max {
                     return Ok(out);
                 }
@@ -311,6 +321,18 @@ mod tests {
         s.append(&["c".to_string()]).unwrap();
         let got: Vec<_> = values(&s).into_iter().map(|(_, v)| v).collect();
         assert_eq!(got, ["a", "b", "c"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn unreadable_records_do_not_block_the_rest() {
+        let d = dir("unreadable");
+        let mut s = Spool::open(&d, 1 << 20).unwrap();
+        // JSON writes infinity as null, which is no f64 when read back.
+        s.append(&[1.0, f64::INFINITY, 3.0]).unwrap();
+        assert_eq!(s.read::<f64>(10).unwrap(), [(1, 1.0), (3, 3.0)]);
+        s.ack(3).unwrap();
+        assert_eq!(s.pending(), 0);
         fs::remove_dir_all(&d).unwrap();
     }
 
