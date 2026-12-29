@@ -53,6 +53,7 @@ message Hello {
 message HubMessage {
   oneof kind {
     Welcome welcome = 1;
+    Config config = 2;
   }
 }
 
@@ -62,4 +63,94 @@ message Welcome {
   string name = 1;
   // Watcher version of the hub.
   string version = 2;
+}
+
+// The checks the node runs, all of them: a job that is no longer listed
+// stops. Sent after Welcome and again whenever they change.
+message Config {
+  repeated Job jobs = 1;
+}
+
+// A check of one service, with everything the node needs to run it: macros
+// are expanded and defaults filled in, so the node reads no object files.
+message Job {
+  // `host/service`.
+  string id = 1;
+  // Results come from outside; there is no command. Said on its own, since
+  // a node also finds no command when it doesn't know the kind yet.
+  bool passive = 2;
+  oneof command {
+    Argv argv = 3;
+    // A script for `/bin/sh -c`.
+    string shell = 4;
+    Builtin builtin = 5;
+  }
+  // Set when the command runs on the host, over SSH.
+  Remote remote = 6;
+  uint64 timeout_ms = 7;
+  Format format = 8;
+  // By metric name.
+  map<string, Thresholds> thresholds = 9;
+  uint64 interval_ms = 10;
+  uint64 retry_interval_ms = 11;
+  uint32 max_attempts = 12;
+  // Gives its host its UP/DOWN state.
+  bool host_check = 13;
+  // Passive checks: how long a result stays valid.
+  optional uint64 freshness_ms = 14;
+  // Flap detection; off when not set.
+  Flap flap = 15;
+}
+
+// A program and its arguments, run without a shell.
+message Argv {
+  repeated string args = 1;
+}
+
+// A built-in check, as its name and settings rather than their parsed form:
+// the node parses them with its own version of the check.
+message Builtin {
+  string name = 1;
+  string address = 2;
+  map<string, string> vars = 3;
+  // The host's Proxmox VE settings, for the `proxmox-*` checks.
+  Proxmox proxmox = 4;
+}
+
+message Proxmox {
+  // The name of the API token in the secrets, not the token.
+  string secret = 1;
+  uint32 port = 2;
+  optional string fingerprint = 3;
+  bool verify = 4;
+  optional uint32 vmid = 5;
+}
+
+message Remote {
+  string address = 1;
+  uint32 port = 2;
+  string user = 3;
+  // The name of the credential in the secrets, not the credential.
+  string secret = 4;
+  // Upload the program first.
+  bool copy = 5;
+}
+
+// Thresholds of a metric, as written in the configuration.
+message Thresholds {
+  optional string warn = 1;
+  optional string crit = 2;
+}
+
+// Percent state change at which flapping ends and starts.
+message Flap {
+  double low = 1;
+  double high = 2;
+}
+
+enum Format {
+  FORMAT_AUTO = 0;
+  FORMAT_NAGIOS = 1;
+  FORMAT_KEY_VALUE = 2;
+  FORMAT_JSON = 3;
 }

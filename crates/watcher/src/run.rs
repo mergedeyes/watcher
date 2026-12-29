@@ -87,14 +87,15 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
         args.listen = None;
     }
     let (bootstrap, conf_dir) = config_cmd::locate(args.path.as_deref())?;
-    // A node only keeps the link to its hub.
+    // A node runs what its hub sends; it has no object files.
     if let Some(b) = bootstrap.as_ref().filter(|b| b.role == InstanceRole::Node) {
-        return crate::node_cmd::run_node(b).await;
+        return crate::node_cmd::run_node(b, args.max_concurrent, args.all).await;
     }
     let node_link = match bootstrap.as_ref().filter(|b| b.role == InstanceRole::Hub) {
         Some(b) => Some(crate::node_cmd::link_plan(b)?),
         None => None,
     };
+    let nodes = node_link.is_some();
     let check_dirs = config_cmd::check_dirs(bootstrap.as_ref(), &conf_dir);
     let Some(config) = load(&conf_dir, &check_dirs) else {
         bail!("configuration has errors");
@@ -153,6 +154,7 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
     for warning in setup_warnings(&config, &notifier) {
         warn!("{warning}");
     }
+    warn_without_hub(&config, nodes);
     let (config_tx, config_rx) = watch::channel(config.clone());
     let (notify_tx, notify_rx) = mpsc::channel(1000);
 
@@ -224,7 +226,7 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
     let (control, control_rx) = mpsc::channel(64);
     let (events_tx, mut events) = mpsc::channel(256);
     let scheduler = tokio::spawn(schedule(
-        jobs(&config, &check_dirs),
+        jobs(&config, &check_dirs, nodes),
         initial,
         args.max_concurrent,
         ssh.clone(),
@@ -300,6 +302,7 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
         config_tx: &config_tx,
         hub: &hub,
         check_dirs: &check_dirs,
+        nodes,
         host_checks: host_checks(&config),
     };
     // Downtimes starting and ending (windows are per minute).
@@ -414,6 +417,8 @@ struct Running<'a> {
     config_tx: &'a watch::Sender<Arc<Config>>,
     hub: &'a Hub,
     check_dirs: &'a CheckDirs,
+    /// Hosts that name a node are checked there (`role = "hub"`).
+    nodes: bool,
     /// Ids of the services that give their host UP/DOWN.
     host_checks: HashSet<String>,
 }
@@ -519,7 +524,7 @@ impl Running<'_> {
         info!("reloaded: {} services", config.services.len());
         if self
             .control
-            .send(Control::Reload(jobs(&config, self.check_dirs)))
+            .send(Control::Reload(jobs(&config, self.check_dirs, self.nodes)))
             .await
             .is_err()
         {
@@ -528,6 +533,7 @@ impl Running<'_> {
         for warning in setup_warnings(&config, self.notifier) {
             warn!("{warning}");
         }
+        warn_without_hub(&config, self.nodes);
         self.host_checks = host_checks(&config);
         let config = Arc::new(config);
         if let Err(err) = self.sinks.reload(&config).await {
@@ -536,6 +542,18 @@ impl Running<'_> {
         self.config_tx.send_replace(config.clone());
         self.hub.set_config(config);
         Ok(())
+    }
+}
+
+/// Without `role = "hub"` no node can connect, so hosts that name one are
+/// checked from here, which may give other results than from their site.
+fn warn_without_hub(config: &Config, nodes: bool) {
+    let hosts = config.hosts.iter().filter(|h| h.node.is_some()).count();
+    if !nodes && hosts > 0 {
+        warn!(
+            "{hosts} hosts name a node, but this is not a hub (role = \"hub\" in watcher.toml): \
+             their checks run here"
+        );
     }
 }
 
@@ -706,7 +724,7 @@ fn load(conf_dir: &Path, check_dirs: &CheckDirs) -> Option<Config> {
     config
 }
 
-fn print_event(event: &Event, all: bool) {
+pub(crate) fn print_event(event: &Event, all: bool) {
     let s = &event.state;
     if let Some(started) = event.flap {
         let what = if started { "started" } else { "stopped" };

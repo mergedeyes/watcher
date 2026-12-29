@@ -2,6 +2,7 @@
 //! there with a token, then keep a session open with their certificate.
 
 use crate::Hub;
+use crate::node_config::node_config;
 use crate::nodes::NodeLink;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -114,6 +115,30 @@ fn peer(addr: Option<SocketAddr>) -> String {
     addr.map_or("an unknown address".into(), |a| a.to_string())
 }
 
+/// Sends node `name` its checks, now and after every reload that changes
+/// them, until the session is gone.
+async fn send_config(hub: &Hub, name: &str, tx: &mpsc::Sender<Result<HubMessage, Status>>) {
+    // Subscribed before the first read, so no reload is missed.
+    let mut reloaded = hub.reloaded.subscribe();
+    let mut sent = None;
+    loop {
+        let config = node_config(&hub.config(), name);
+        if sent.as_ref() != Some(&config) {
+            info!("sending node {name} its {} checks", config.jobs.len());
+            let message = HubMessage {
+                kind: Some(hub_message::Kind::Config(config.clone())),
+            };
+            if tx.send(Ok(message)).await.is_err() {
+                return;
+            }
+            sent = Some(config);
+        }
+        if reloaded.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 type HubStream = Pin<Box<dyn Stream<Item = Result<HubMessage, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -213,6 +238,7 @@ impl Link for Service {
             let why = tokio::select! {
                 why = closed => why.ok(),
                 _ = async { while let Ok(Some(_)) = inbound.message().await {} } => None,
+                () = send_config(&hub, &name, &tx) => None,
             };
             match why {
                 Some(why) => {

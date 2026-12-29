@@ -1,20 +1,24 @@
-//! A node joining a hub and keeping its session, against a real database;
-//! runs when `WATCHER_TEST_POSTGRES_URL` is set (see compose.yaml).
+//! A node joining a hub, keeping its session and running its checks,
+//! against a real database; those tests run when `WATCHER_TEST_POSTGRES_URL` is set (see compose.yaml).
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use prost::Message;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tower::ServiceExt;
-use watcher_config::Config;
+use watcher_config::{CheckDirs, Config, load_dir};
+use watcher_exec::scheduler::Event;
 use watcher_hub::ca::Ca;
 use watcher_hub::{AuthSettings, Hub, NodeLink, new_join_token, serve_node_link};
+use watcher_node::Settings;
 use watcher_proto::{JoinToken, fingerprint};
 use watcher_store::Store;
 
@@ -40,6 +44,27 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("watcher-node-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+fn settings(data_dir: &Path) -> Settings {
+    Settings {
+        data_dir: data_dir.to_path_buf(),
+        hostname: "test-host".into(),
+        path: std::env::var_os("PATH").unwrap().into(),
+        max_concurrent: 4,
+    }
+}
+
+/// A configuration from one object file.
+fn config(text: &str) -> Arc<Config> {
+    // Tests load several, also at the same time.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let dir = temp_dir(&format!("conf-{}", COUNT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.toml"), text).unwrap();
+    let loaded = load_dir(&dir).unwrap_or_else(|errors| panic!("{errors:?}"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    Arc::new(loaded.config)
 }
 
 async fn call(hub: &Arc<Hub>, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -177,7 +202,7 @@ async fn join_connect_rejoin_remove() {
             let shutdown = async {
                 let _ = stopped.await;
             };
-            watcher_node::run(&hub_url, &node_dir, "test-host", shutdown).await
+            watcher_node::run(&hub_url, &settings(&node_dir), |_| {}, shutdown).await
         }
     });
     let connected = wait_for(&hub, "site-a", Some("connected")).await.unwrap();
@@ -232,8 +257,205 @@ async fn join_connect_rejoin_remove() {
 #[tokio::test]
 async fn a_node_that_has_not_joined_does_not_run() {
     let dir = temp_dir("unjoined");
-    let err = watcher_node::run("https://hub.example.com", &dir, "host", async {})
+    let err = watcher_node::run("https://hub.example.com", &settings(&dir), |_| {}, async {})
         .await
         .unwrap_err();
     assert!(err.to_string().contains("watcher node join"), "{err}");
+}
+
+/// Starts the node in `dir`; its results arrive as `(id, message)`.
+fn start(
+    hub_url: &str,
+    dir: &Path,
+) -> (
+    mpsc::UnboundedReceiver<(String, String)>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (hub_url, settings) = (hub_url.to_string(), settings(dir));
+    let task = tokio::spawn(async move {
+        let on_event = |e: &Event| {
+            let _ = tx.send((e.id.clone(), e.result.message.clone()));
+        };
+        watcher_node::run(&hub_url, &settings, on_event, std::future::pending())
+            .await
+            .unwrap();
+    });
+    (rx, task)
+}
+
+/// Waits for a result with this id and message.
+async fn result(events: &mut mpsc::UnboundedReceiver<(String, String)>, id: &str, message: &str) {
+    let found = async {
+        while let Some((i, m)) = events.recv().await {
+            if i == id && m == message {
+                return;
+            }
+        }
+        panic!("the node stopped");
+    };
+    tokio::time::timeout(Duration::from_secs(10), found)
+        .await
+        .unwrap_or_else(|_| panic!("no result {message:?} for {id}"));
+}
+
+fn site_a(message: &str) -> Arc<Config> {
+    config(&format!(
+        r#"
+[service.app]
+command = "echo '{message}'"
+interval = "1s"
+
+[[host]]
+name = "remote"
+address = "192.0.2.1"
+node = "site-a"
+host_check = false
+services = ["app"]
+
+[[host]]
+name = "central"
+address = "192.0.2.2"
+host_check = false
+services = ["app"]
+"#
+    ))
+}
+
+#[tokio::test]
+async fn a_node_runs_the_checks_of_its_hosts() {
+    let Some(url) = database("checks").await else {
+        eprintln!("skipped: set WATCHER_TEST_POSTGRES_URL");
+        return;
+    };
+    let store = Arc::new(Store::connect(&url).await.unwrap());
+    let (hub_dir, node_dir) = (temp_dir("checks-hub"), temp_dir("checks-node"));
+    let ca = Arc::new(Ca::open_or_create(&hub_dir).unwrap());
+    let (control, _rx) = mpsc::channel(16);
+    let hub = Hub::new(
+        site_a("first"),
+        HashMap::new(),
+        control,
+        Some(store.clone()),
+        AuthSettings::OFF,
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_url = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    hub.enable_nodes(NodeLink {
+        ca: ca.clone(),
+        url: hub_url.clone(),
+    });
+    let server = serve_node_link(hub.clone(), listener).unwrap();
+    let (token, _) = new_join_token(&store, &ca, "site-a", false).await.unwrap();
+    watcher_node::join(&hub_url, &token, &node_dir)
+        .await
+        .unwrap();
+
+    let (mut events, node) = start(&hub_url, &node_dir);
+    result(&mut events, "remote/app", "first").await;
+    let stored = node_dir.join("node/config.pb");
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&stored).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600, "commands may hold passwords");
+
+    // A reload on the hub reaches the connected node.
+    hub.set_config(site_a("second"));
+    result(&mut events, "remote/app", "second").await;
+
+    // The hub is gone and the node restarts: it goes on with the last checks.
+    node.abort();
+    server.abort();
+    let _ = server.await;
+    let (mut events, node) = start(&hub_url, &node_dir);
+    let (id, message) = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((id.as_str(), message.as_str()), ("remote/app", "second"));
+    node.abort();
+
+    for dir in [hub_dir, node_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// What a node makes of its jobs is what the hub would run itself: any
+/// setting lost on the way shows up here.
+#[test]
+fn jobs_survive_the_link() {
+    let config = config(
+        r#"
+[check.disk]
+command = "check_disk -w '20%' -p $host.address$"
+interval = "2m"
+retry_interval = "20s"
+max_attempts = 5
+timeout = "7s"
+format = "nagios"
+thresholds = { "/" = { warn = "> 10_000", crit = "> 20GB" }, time = { warn = "500ms" } }
+
+[check.pipeline]
+command = "echo 'a b' | wc -c"
+shell = true
+format = "json"
+flap_detection = false
+
+[check.load]
+command = "check_load"
+run_on = "host"
+copy = true
+
+[check.backup]
+passive = true
+freshness = "26h"
+
+[check.web]
+builtin = "http"
+vars = { path = "/health", headers = { Accept = "text/plain" }, warn = "1", crit = "5" }
+
+[[host]]
+name = "pve1"
+address = "192.0.2.10"
+node = "site-a"
+ssh = { user = "monitor", secret = "key", port = 2222 }
+proxmox = { secret = "pve", port = 8007, verify = false }
+services = ["disk", "pipeline", "load", "backup", "web", "proxmox-node"]
+
+[[host]]
+name = "guest"
+address = "192.0.2.71"
+node = "site-a"
+proxmox = { host = "pve1", vmid = 100 }
+services = ["proxmox-guest", "ping"]
+
+[[host]]
+name = "central"
+address = "192.0.2.2"
+services = ["disk"]
+
+[[host]]
+name = "elsewhere"
+address = "192.0.2.3"
+node = "site-b"
+services = ["disk"]
+"#,
+    );
+    let dirs = CheckDirs::default();
+    let path = dirs.search_path().into();
+    let sent = watcher_hub::node_config(&config, "site-a");
+    let received = watcher_proto::Config::decode(sent.encode_to_vec().as_slice()).unwrap();
+    let on_node = watcher_node::jobs(received, &path);
+
+    let mut expected = watcher_hub::jobs(&config, &dirs, false);
+    expected.retain(|j| j.id.starts_with("pve1/") || j.id.starts_with("guest/"));
+    assert!(expected.len() >= 8, "{expected:#?}");
+    assert_eq!(on_node, expected);
+
+    // The hub itself keeps only the hosts without a node.
+    let central = watcher_hub::jobs(&config, &dirs, true);
+    assert!(!central.is_empty());
+    assert!(central.iter().all(|j| j.id.starts_with("central/")));
 }

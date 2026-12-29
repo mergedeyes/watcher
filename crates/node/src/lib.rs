@@ -1,16 +1,26 @@
 //! The node: joins a hub once, then keeps a session with it open over
-//! mutual TLS, and connects again whenever the link drops.
+//! mutual TLS, and connects again whenever the link drops. It runs the
+//! checks the hub sends it, also while the link is down.
 //!
 //! Its key and certificates live in `data_dir/node/`. They are read again
 //! for every connection, so joining again takes effect without a restart.
+//! The last checks from the hub are kept there too, so that a node that
+//! starts while the hub is unreachable still runs them.
 
+mod jobs;
 mod tls;
+
+pub use jobs::jobs;
 
 use anyhow::{Context, Result, anyhow, bail};
 use hyper_util::rt::TokioIo;
+use prost::Message;
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,10 +32,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Code, Status};
 use tracing::{info, warn};
+use watcher_exec::scheduler::{Control, Event, schedule};
+use watcher_exec::ssh::Pool;
 use watcher_proto::link_client::LinkClient;
 use watcher_proto::{
-    HUB_NAME, Hello, JoinRequest, JoinToken, NodeMessage, fingerprint, hub_address, hub_message,
-    hub_url, node_message,
+    Config, HUB_NAME, Hello, JoinRequest, JoinToken, NodeMessage, fingerprint, hub_address,
+    hub_message, hub_url, node_message,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,6 +47,8 @@ const DIR: &str = "node";
 const KEY: &str = "key.pem";
 const CERT: &str = "cert.pem";
 const CA: &str = "ca.pem";
+/// The last [`Config`] from the hub, encoded.
+const CONFIG: &str = "config.pb";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP/2 pings find connections that died without closing (NAT, power
@@ -44,6 +58,17 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Waits between connection attempts: doubling from the first to the last.
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(60);
+
+/// How a node runs.
+pub struct Settings {
+    pub data_dir: PathBuf,
+    /// Shown on the hub.
+    pub hostname: String,
+    /// `PATH` for checks: this machine's check directories and PATH.
+    pub path: Arc<OsStr>,
+    /// Checks running at the same time.
+    pub max_concurrent: usize,
+}
 
 /// Where the node keeps its key and certificates.
 pub fn files_dir(data_dir: &Path) -> PathBuf {
@@ -149,19 +174,27 @@ pub async fn join(url: &str, token: &JoinToken, data_dir: &Path) -> Result<Joine
     let dir = files_dir(data_dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let replaced = joined(data_dir);
+    // Checks from an earlier hub or name are not this node's.
+    match std::fs::remove_file(dir.join(CONFIG)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(err)
+                .with_context(|| format!("cannot remove {}", dir.join(CONFIG).display()));
+        }
+        _ => {}
+    }
     // The certificate goes last: it is what marks the node as joined.
-    write(&dir.join(KEY), &key.serialize_pem(), true)?;
-    write(&dir.join(CA), &reply.ca, false)?;
-    write(&dir.join(CERT), &reply.certificate, false)?;
+    write(&dir.join(KEY), key.serialize_pem().as_bytes(), true)?;
+    write(&dir.join(CA), reply.ca.as_bytes(), false)?;
+    write(&dir.join(CERT), reply.certificate.as_bytes(), false)?;
     Ok(Joined {
         name: reply.name,
         replaced,
     })
 }
 
-/// Writes `text` to `path` through a temporary file; with `private`,
+/// Writes `data` to `path` through a temporary file; with `private`,
 /// readable by the owner only.
-fn write(path: &Path, text: &str, private: bool) -> Result<()> {
+fn write(path: &Path, data: &[u8], private: bool) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("tmp");
@@ -172,9 +205,24 @@ fn write(path: &Path, text: &str, private: bool) -> Result<()> {
     }
     options
         .open(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .and_then(|mut f| f.write_all(data))
         .and_then(|()| std::fs::rename(&tmp, path))
         .with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// The checks the hub sent last, if any.
+fn stored_config(data_dir: &Path) -> Config {
+    let path = files_dir(data_dir).join(CONFIG);
+    let config = match std::fs::read(&path) {
+        Ok(data) => Config::decode(data.as_slice()).map_err(|e| e.to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+        Err(err) => Err(err.to_string()),
+    };
+    // The hub sends them again, so this only matters while it is away.
+    config.unwrap_or_else(|err| {
+        warn!("cannot read the checks in {}: {err}", path.display());
+        Config::default()
+    })
 }
 
 /// The TLS settings for a session, from the files of `join`.
@@ -201,11 +249,11 @@ fn session_tls(data_dir: &Path) -> Result<Arc<rustls::ClientConfig>> {
 async fn session(
     host: &str,
     port: u16,
-    data_dir: &Path,
-    hostname: &str,
+    settings: &Settings,
+    control: &mpsc::Sender<Control>,
     connected: &mut bool,
 ) -> Result<()> {
-    let tls = session_tls(data_dir)?;
+    let tls = session_tls(&settings.data_dir)?;
     let url = hub_url(host, port);
     let channel = channel(host, port, tls)
         .await
@@ -214,11 +262,14 @@ async fn session(
     let hello = NodeMessage {
         kind: Some(node_message::Kind::Hello(Hello {
             version: VERSION.into(),
-            hostname: hostname.into(),
+            hostname: settings.hostname.clone(),
         })),
     };
     tx.send(hello).await.expect("the receiver is still here");
     let mut inbound = LinkClient::new(channel)
+        // The checks come in one message, which for thousands of them is
+        // larger than tonic's default of 4 MiB. The hub is trusted.
+        .max_decoding_message_size(usize::MAX)
         .session(ReceiverStream::new(rx))
         .await
         .map_err(refused)?
@@ -232,41 +283,90 @@ async fn session(
                     welcome.name, welcome.version
                 );
             }
-            None => bail!("the hub answered with a message this version doesn't know"),
+            _ => bail!("the hub answered with a message this version doesn't know"),
         },
         None => bail!("the hub closed the connection right away"),
     }
-    // The hub sends nothing else yet; the session lasts until it ends.
-    while inbound
+    while let Some(message) = inbound
         .message()
         .await
         .map_err(|status| ended(status, &url))?
-        .is_some()
-    {}
+    {
+        match message.kind {
+            Some(hub_message::Kind::Config(config)) => {
+                info!("the hub sent {} checks", config.jobs.len());
+                let path = files_dir(&settings.data_dir).join(CONFIG);
+                // Commands may hold passwords, so only the owner reads it.
+                if let Err(err) = write(&path, &config.encode_to_vec(), true) {
+                    warn!("{err:#}; after a restart, checks wait for the hub");
+                }
+                let jobs = jobs(config, &settings.path);
+                if control.send(Control::Reload(jobs)).await.is_err() {
+                    bail!("the scheduler is not running");
+                }
+            }
+            // A newer hub may send more than this version knows.
+            Some(hub_message::Kind::Welcome(_)) | None => {}
+        }
+    }
     drop(tx);
     Ok(())
 }
 
-/// Keeps a session with the hub at `url` open until `shutdown` completes,
-/// connecting again after each drop. Fails only if this machine hasn't
-/// joined a hub.
+/// Runs the node of the hub at `url` until `shutdown` completes: its checks,
+/// with each result passed to `on_event`, and the link to the hub. Fails
+/// only if this machine hasn't joined a hub.
 pub async fn run(
     url: &str,
-    data_dir: &Path,
-    hostname: &str,
+    settings: &Settings,
+    mut on_event: impl FnMut(&Event),
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let (host, port) = hub_address(url).map_err(|e| anyhow!(e))?;
-    session_tls(data_dir)?;
-    tokio::pin!(shutdown);
+    session_tls(&settings.data_dir)?;
+
+    let stored = stored_config(&settings.data_dir);
+    if !stored.jobs.is_empty() {
+        info!("starting with the hub's last {} checks", stored.jobs.len());
+    }
+    // Secrets stay on the hub for now, so checks that need one fail.
+    let pool = Pool::unavailable("checks on nodes can't use secrets yet");
+    let (control, control_rx) = mpsc::channel(64);
+    let (events_tx, mut events) = mpsc::channel(256);
+    let scheduler = tokio::spawn(schedule(
+        jobs(stored, &settings.path),
+        HashMap::new(),
+        settings.max_concurrent,
+        Arc::new(pool),
+        control_rx,
+        events_tx,
+    ));
+
+    let link = keep_link(&host, port, settings, &control);
+    tokio::pin!(link, shutdown);
+    loop {
+        tokio::select! {
+            never = &mut link => match never {},
+            Some(event) = events.recv() => on_event(&event),
+            () = &mut shutdown => break,
+        }
+    }
+    scheduler.abort();
+    Ok(())
+}
+
+/// Keeps a session with the hub open, connecting again after each drop.
+/// Never returns.
+async fn keep_link(
+    host: &str,
+    port: u16,
+    settings: &Settings,
+    control: &mpsc::Sender<Control>,
+) -> Infallible {
     let mut wait = FIRST_RETRY;
     loop {
         let mut connected = false;
-        let result = tokio::select! {
-            result = session(&host, port, data_dir, hostname, &mut connected) => result,
-            () = &mut shutdown => return Ok(()),
-        };
-        match result {
+        match session(host, port, settings, control, &mut connected).await {
             Ok(()) => info!("the hub closed the connection"),
             Err(err) => warn!("{err:#}"),
         }
@@ -275,10 +375,7 @@ pub async fn run(
             wait = FIRST_RETRY;
         }
         info!("connecting again in {}s", wait.as_secs());
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            () = &mut shutdown => return Ok(()),
-        }
+        tokio::time::sleep(wait).await;
         wait = (wait * 2).min(LAST_RETRY);
     }
 }

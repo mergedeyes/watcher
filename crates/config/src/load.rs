@@ -2818,7 +2818,8 @@ fn check_hash(command: Option<&CommandLine>, format: Format, on_host: bool) -> S
         Some(CommandLine::Argv(argv)) => format!("argv\0{}\0{format}", argv.join("\0")),
         Some(CommandLine::Shell(script)) => format!("shell\0{script}\0{format}"),
         Some(CommandLine::Builtin(b)) => format!("builtin\0{b}\0{format}"),
-        None => format!("passive\0{format}"),
+        // Unsupported commands only exist on nodes, not in a configuration.
+        None | Some(CommandLine::Unsupported(_)) => format!("passive\0{format}"),
     };
     // The same command on the host measures something else. Appended only
     // then, so that existing hashes stay the same.
@@ -3223,7 +3224,7 @@ fn yes() -> bool {
 /// Where the `proxmox-*` checks of `host` ask and how they log in: the
 /// host's own `proxmox` settings, or for a VM or container, those of the
 /// Proxmox VE host it names, with its VM ID.
-fn proxmox_target(
+pub fn proxmox_target(
     config: &Config,
     host: &Host,
 ) -> Option<(String, watcher_exec::builtin::proxmox::Settings)> {

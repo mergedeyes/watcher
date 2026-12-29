@@ -11,6 +11,7 @@ pub mod discovery;
 mod link;
 mod list;
 mod locks;
+mod node_config;
 mod nodes;
 mod ops;
 pub mod ssh;
@@ -24,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use watcher_config::{CheckDirs, Config};
 use watcher_core::{CheckResult, HostState, ServiceState, StateType};
 use watcher_exec::scheduler::{Control, Event, Job};
@@ -34,6 +35,7 @@ use watcher_store::{HostSpec, ServiceSpec, Store, StoredState};
 pub use auth::AuthSettings;
 pub use config::{ConfigFiles, Reload};
 pub use link::serve as serve_node_link;
+pub use node_config::node_config;
 pub use nodes::{NodeLink, TOKEN_TTL, check_name, join_command, new_join_token};
 pub use ops::{DowntimeChange, OpenProblem};
 pub use ssh::{StoreVault, remote};
@@ -125,6 +127,8 @@ pub struct Hub {
     link: OnceLock<NodeLink>,
     /// Nodes connected right now.
     nodes: nodes::Registry,
+    /// Signals a new configuration to the sessions of the nodes.
+    reloaded: watch::Sender<()>,
     /// Runs of the discoveries.
     discovery: discovery::Runs,
 }
@@ -178,6 +182,7 @@ impl Hub {
             summary: Mutex::new(None),
             link: OnceLock::new(),
             nodes: nodes::Registry::default(),
+            reloaded: watch::Sender::new(()),
             discovery: discovery::Runs::default(),
         })
     }
@@ -276,6 +281,7 @@ impl Hub {
         // Host flags may now cover other services.
         self.sync_scheduler();
         self.changed();
+        self.reloaded.send_replace(());
         let _ = self.updates.send(Update::Reload);
     }
 
@@ -343,13 +349,16 @@ impl Hub {
     }
 }
 
-/// Scheduler jobs for all services of `config`. Commands are looked up in
-/// `check_dirs` first.
-pub fn jobs(config: &Config, check_dirs: &CheckDirs) -> Vec<Job> {
+/// Jobs for this instance's own scheduler. Commands are looked up in
+/// `check_dirs` first. With `nodes` (on a hub), hosts that name a node are
+/// left to it (see [`node_config`]); without, there is nobody else to check
+/// them, so all services run here.
+pub fn jobs(config: &Config, check_dirs: &CheckDirs, nodes: bool) -> Vec<Job> {
     let path: Arc<std::ffi::OsStr> = check_dirs.search_path().as_os_str().into();
     config
         .services
         .iter()
+        .filter(|s| !nodes || config.host(s).node.is_none())
         .map(|service| {
             let settings = &service.settings;
             Job {

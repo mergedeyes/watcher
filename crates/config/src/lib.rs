@@ -28,7 +28,7 @@ pub use bootstrap::{
 pub use check_dirs::CheckDirs;
 pub use expr::{Expr, ExprError};
 pub use jiff::tz::TimeZone;
-pub use load::{load_dir, load_dir_with};
+pub use load::{load_dir, load_dir_with, proxmox_target};
 pub use schedule::Window;
 pub use select::{HostSelector, ServiceSelector};
 
