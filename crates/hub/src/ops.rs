@@ -9,6 +9,7 @@
 
 use crate::api::{ApiError, parse_time};
 use crate::auth::CurrentUser;
+use crate::node_config::{job, node_of};
 use crate::{Hub, Update};
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
@@ -21,7 +22,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 use watcher_config::{Config, Host, Service};
-use watcher_core::{HostState, State as CheckState, StateType};
+use watcher_core::{HostState, State as CheckState, StateType, Termination};
 use watcher_exec::scheduler::{Control, Scheduled};
 use watcher_store::{Downtime, Flag, FlagKind};
 
@@ -176,16 +177,19 @@ impl Ops {
         let ids = config
             .services
             .iter()
-            .filter(|s| {
-                self.has(FlagKind::NoChecks, &s.id)
-                    || self.has(FlagKind::NoChecks, &config.host(s).name)
-            })
+            .filter(|s| self.checks_off(config, s))
             .map(|s| s.id.clone())
             .collect();
         Control::Pause {
             all: !self.checks,
             ids,
         }
+    }
+
+    /// Whether the checks of this service or its host are off.
+    fn checks_off(&self, config: &Config, service: &Service) -> bool {
+        self.has(FlagKind::NoChecks, &service.id)
+            || self.has(FlagKind::NoChecks, &config.host(service).name)
     }
 }
 
@@ -334,7 +338,27 @@ impl Hub {
         Ok(())
     }
 
-    /// Sends the checks that are off to the scheduler.
+    /// The checks of node `name` that are off.
+    pub(crate) fn node_pause(&self, name: &str) -> watcher_proto::Pause {
+        let live = self.read();
+        let services = live.config.services.iter();
+        watcher_proto::Pause {
+            all: !live.ops.checks,
+            services: services
+                .filter(|s| node_of(&live.config, s) == Some(name))
+                .filter(|s| live.ops.checks_off(&live.config, s))
+                .map(|s| s.id.clone())
+                .collect(),
+        }
+    }
+
+    /// The node that runs `service`; `None` on an instance without nodes.
+    pub(crate) fn runs_on(&self, config: &Config, service: &Service) -> Option<String> {
+        self.link.get()?;
+        node_of(config, service).map(String::from)
+    }
+
+    /// Sends the checks that are off to the scheduler and the nodes.
     pub(crate) fn sync_scheduler(&self) {
         let pause = {
             let live = self.read();
@@ -343,6 +367,7 @@ impl Hub {
         if self.control.try_send(pause).is_err() {
             warn!("scheduler queue full: check pausing not updated");
         }
+        self.nodes_changed.send_replace(());
     }
 
     /// Why notifications for this result are held back, if they are. A
@@ -686,11 +711,31 @@ pub(crate) async fn action(
                     !passive
                 })
                 .collect();
-            hub.control
-                .send(Control::RunNow(ids.clone()))
-                .await
-                .map_err(|_| ApiError::Unavailable("the scheduler is not running".into()))?;
-            result.done = ids;
+            let mut here = Vec::new();
+            let mut on_nodes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for id in ids {
+                let service = config.service(&id);
+                match service.and_then(|s| hub.runs_on(&config, s)) {
+                    Some(node) => on_nodes.entry(node).or_default().push(id),
+                    None => here.push(id),
+                }
+            }
+            if !here.is_empty() {
+                hub.control
+                    .send(Control::RunNow(here.clone()))
+                    .await
+                    .map_err(|_| ApiError::Unavailable("the scheduler is not running".into()))?;
+            }
+            result.done = here;
+            for (node, ids) in on_nodes {
+                match hub.nodes.run_now(&node, ids.clone()).await {
+                    Ok(()) => result.done.extend(ids),
+                    Err(reason) => result.skipped.extend(ids.into_iter().map(|target| Skipped {
+                        target,
+                        reason: reason.clone(),
+                    })),
+                }
+            }
         }
         "ack" => {
             let mut targets = Vec::new();
@@ -1072,6 +1117,14 @@ pub(crate) async fn process(State(hub): Shared) -> Result<Json<serde_json::Value
                 .is_empty()
         })
         .count();
+    let on_nodes = match hub.link.get() {
+        Some(_) => config
+            .services
+            .iter()
+            .filter(|s| node_of(config, s).is_some())
+            .count(),
+        None => 0,
+    };
     let count = |kind: FlagKind| ops.flags.keys().filter(|(k, _)| *k == kind).count();
     let results = hub.results.lock().unwrap_or_else(|e| e.into_inner());
     Ok(Json(json!({
@@ -1091,6 +1144,8 @@ pub(crate) async fn process(State(hub): Shared) -> Result<Json<serde_json::Value
             "running": running,
             "paused": paused,
             "passive": passive,
+            // Checks that nodes run; the other numbers are the hub's own.
+            "on_nodes": on_nodes,
         },
         "results": {
             "last_1m": results.since(now, Duration::from_secs(60)),
@@ -1156,7 +1211,8 @@ pub(crate) struct ScheduleQuery {
     limit: Option<usize>,
 }
 
-/// `GET /scheduler`: services by when they run next.
+/// `GET /scheduler`: services by when they run next. Only those this
+/// instance runs itself: nodes keep their own schedule.
 pub(crate) async fn scheduler(
     State(hub): Shared,
     Query(q): Query<ScheduleQuery>,
@@ -1231,20 +1287,71 @@ async fn run_once(
             watcher_exec::run_with(command, &options, secrets).await
         }
     };
-    let result = watcher_core::evaluate(&execution.output, format, thresholds);
-    let termination = execution.output.termination.to_string();
     let command = match remote {
         Some(r) => format!("{command} (on {})", r.target),
         None => command.to_string(),
     };
-    Ok(RunResult {
+    Ok(RunResult::new(
         command,
-        result,
-        stdout: execution.output.stdout,
-        stderr: execution.output.stderr,
-        termination,
-        duration_ms: execution.duration.as_secs_f64() * 1000.0,
-    })
+        execution.output,
+        execution.duration,
+        format,
+        thresholds,
+    ))
+}
+
+impl RunResult {
+    fn new(
+        command: String,
+        output: watcher_core::RawOutput,
+        duration: Duration,
+        format: watcher_core::Format,
+        thresholds: &BTreeMap<String, watcher_core::ThresholdSpec>,
+    ) -> Self {
+        RunResult {
+            command,
+            result: watcher_core::evaluate(&output, format, thresholds),
+            termination: output.termination.to_string(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            duration_ms: duration.as_secs_f64() * 1000.0,
+        }
+    }
+}
+
+/// Runs `service` once on `node`, which has the programs and reaches the
+/// host.
+async fn run_on_node(
+    hub: &Hub,
+    config: &Config,
+    service: &Service,
+    node: &str,
+) -> Result<RunResult, ApiError> {
+    use watcher_proto::check_run::Termination as Sent;
+    let run = hub
+        .nodes
+        .run_check(node, job(config, service))
+        .await
+        .map_err(ApiError::Unavailable)?;
+    let output = watcher_core::RawOutput {
+        termination: match run.termination {
+            Some(Sent::Exited(code)) => Termination::Exited(code),
+            Some(Sent::Signaled(signal)) => Termination::Signaled(signal),
+            Some(Sent::TimedOutMs(ms)) => Termination::TimedOut(Duration::from_millis(ms)),
+            Some(Sent::Failed(why)) => Termination::Failed(why),
+            None => Termination::Failed("the node didn't say how it ended".into()),
+        },
+        stdout: run.stdout,
+        stderr: run.stderr,
+    };
+    let command = service.command.as_ref().map(ToString::to_string);
+    Ok(RunResult::new(
+        format!("{} (on node {node})", command.unwrap_or_default()),
+        output,
+        Duration::from_nanos(run.duration_ns),
+        service.settings.format,
+        &service.settings.thresholds,
+    ))
 }
 
 /// `POST /services/{host}/{service}/run`: runs the service's command now
@@ -1256,17 +1363,19 @@ pub(crate) async fn run_service(
 ) -> Result<Json<RunResult>, ApiError> {
     author(&hub, &user)?;
     let id = format!("{host}/{name}");
-    let service = hub
-        .config()
+    let config = hub.config();
+    let service = config
         .service(&id)
-        .cloned()
         .ok_or_else(|| ApiError::NotFound(format!("no service {id:?}")))?;
     let command = service
         .command
         .as_ref()
         .ok_or_else(|| ApiError::BadRequest(format!("{id} is passive: no command")))?;
+    if let Some(node) = hub.runs_on(&config, service) {
+        return Ok(Json(run_on_node(&hub, &config, service, &node).await?));
+    }
     let settings = &service.settings;
-    let remote = crate::remote(&hub.config(), &service);
+    let remote = crate::remote(&config, service);
     Ok(Json(
         run_once(
             &hub,

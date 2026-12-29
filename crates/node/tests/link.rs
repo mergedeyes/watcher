@@ -400,6 +400,118 @@ async fn a_node_runs_the_checks_of_its_hosts() {
     }
 }
 
+#[tokio::test]
+async fn commands_reach_the_node() {
+    let Some(url) = database("commands").await else {
+        eprintln!("skipped: set WATCHER_TEST_POSTGRES_URL");
+        return;
+    };
+    let store = Arc::new(Store::connect(&url).await.unwrap());
+    let (hub_dir, node_dir) = (temp_dir("commands-hub"), temp_dir("commands-node"));
+    let ca = Arc::new(Ca::open_or_create(&hub_dir).unwrap());
+    // `rare` only runs when asked: its first run is up to 30 days away.
+    let config = config(
+        r#"
+[service.often]
+command = "echo often"
+interval = "1s"
+
+[service.rare]
+command = "echo rare; echo detail >&2; exit 1"
+shell = true
+interval = "30d"
+
+[service.backup]
+passive = true
+
+[[host]]
+name = "remote"
+address = "192.0.2.1"
+node = "site-a"
+host_check = false
+services = ["often", "rare", "backup"]
+"#,
+    );
+    let Running {
+        hub,
+        hub_url,
+        server,
+        // Kept: the hub ends sessions once nobody takes in the results.
+        live: _live,
+    } = start_hub(config, &store, &ca, 0).await;
+    let action = async |action: &str, services: Value| {
+        let uri = format!("/api/v1/actions/{action}");
+        let (status, body) = call(&hub, "POST", &uri, Some(json!({ "services": services }))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    let run = async || call(&hub, "POST", "/api/v1/services/remote/rare/run", None).await;
+
+    // Without its node, nothing runs, and the answer says why.
+    let recheck = action("recheck", json!(["remote/rare"])).await;
+    assert_eq!(recheck["done"], json!([]));
+    assert_eq!(
+        recheck["skipped"][0]["reason"],
+        "node site-a is not connected"
+    );
+    assert_eq!(run().await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    let (token, _) = new_join_token(&store, &ca, "site-a", false).await.unwrap();
+    watcher_node::join(&hub_url, &token, &node_dir)
+        .await
+        .unwrap();
+    let (mut events, node) = start(&hub_url, &node_dir);
+    result(&mut events, "remote/often", "often").await;
+
+    let recheck = action("recheck", json!(["remote/rare", "remote/backup"])).await;
+    assert_eq!(recheck["done"], json!(["remote/rare"]));
+    assert_eq!(recheck["skipped"][0]["reason"], "passive");
+    result(&mut events, "remote/rare", "rare").await;
+
+    // A test run comes back to whoever asked and is no result.
+    let (status, ran) = run().await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(ran["stdout"], "rare\n");
+    assert_eq!(ran["stderr"], "detail\n");
+    assert!(
+        ran["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("(on node site-a)"),
+        "{ran}"
+    );
+
+    // The node says itself whether an active service is OK.
+    let submitted = json!({ "exit_code": 0, "output": "fine" });
+    let uri = "/api/v1/services/remote/rare/result";
+    let (status, _) = call(&hub, "POST", uri, Some(submitted)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Disabled: no more runs, except when asked for.
+    action("disable-checks", json!(["remote/often"])).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    while let Ok((id, _)) = events.try_recv() {
+        assert_eq!(id, "remote/often", "the test run is not a result");
+    }
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(events.try_recv().is_err(), "the check is off");
+    action("recheck", json!(["remote/often"])).await;
+    result(&mut events, "remote/often", "often").await;
+
+    // Still off after a restart of the node without its hub.
+    node.abort();
+    server.abort();
+    let _ = server.await;
+    let (mut events, node) = start(&hub_url, &node_dir);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(events.try_recv().is_err(), "the check is still off");
+    node.abort();
+
+    for dir in [hub_dir, node_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// What a node makes of its jobs is what the hub would run itself: any
 /// setting lost on the way shows up here.
 #[test]
@@ -468,14 +580,21 @@ services = ["disk"]
     let on_node = watcher_node::jobs(received, &path);
 
     let mut expected = watcher_hub::jobs(&config, &dirs, false);
-    expected.retain(|j| j.id.starts_with("pve1/") || j.id.starts_with("guest/"));
+    expected.retain(|j| !j.id.starts_with("central/") && !j.id.starts_with("elsewhere/"));
+    // Results of passive services are submitted to the hub.
+    expected.retain(|j| j.id != "pve1/backup");
     assert!(expected.len() >= 8, "{expected:#?}");
     assert_eq!(on_node, expected);
 
-    // The hub itself keeps only the hosts without a node.
+    // The hub itself keeps the rest.
     let central = watcher_hub::jobs(&config, &dirs, true);
     assert!(!central.is_empty());
-    assert!(central.iter().all(|j| j.id.starts_with("central/")));
+    assert!(central.iter().any(|j| j.id == "pve1/backup"));
+    assert!(
+        central
+            .iter()
+            .all(|j| j.id.starts_with("central/") || j.id == "pve1/backup")
+    );
 }
 
 /// Records a node's results from its own point of view.

@@ -2,6 +2,7 @@
 //! notifications, then stored and acknowledged.
 
 use crate::Hub;
+use crate::node_config::node_of;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -194,13 +195,13 @@ pub(crate) async fn store(
     }
 }
 
-/// A result from node `node`; `None` if the service is not one of the
-/// node's. A node reports on its own hosts only, whatever it sends.
+/// A result from node `node`; `None` if the node doesn't run the service.
+/// A node reports on its own hosts only, whatever it sends.
 fn record(config: &Config, node: &str, r: proto::Record) -> Result<Option<Record>, String> {
     let Some(service) = config.service(&r.service) else {
         return Ok(None);
     };
-    if config.host(service).node.as_deref() != Some(node) {
+    if node_of(config, service) != Some(node) {
         return Ok(None);
     }
     let format = match r.format {
@@ -292,10 +293,13 @@ mod tests {
 [service.app]
 command = "true"
 
+[service.backup]
+passive = true
+
 [[host]]
 name = "a"
 node = "site-a"
-services = ["app"]
+services = ["app", "backup"]
 
 [[host]]
 name = "b"
@@ -313,7 +317,7 @@ services = ["app"]
         let own = record(&config, "site-a", result("a/app")).unwrap().unwrap();
         // A state from a newer version.
         assert_eq!(own.result.state, State::Unknown);
-        for other in ["b/app", "central/app", "a/gone", "nowhere/app"] {
+        for other in ["b/app", "central/app", "a/backup", "a/gone", "nowhere/app"] {
             assert_eq!(
                 record(&config, "site-a", result(other)),
                 Ok(None),

@@ -4,7 +4,7 @@
 use crate::Hub;
 use crate::node_config::node_config;
 use crate::node_results::{Intake, NodeResults, source, store as store_results};
-use crate::nodes::NodeLink;
+use crate::nodes::{Line, NodeLink};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -123,7 +123,7 @@ fn peer(addr: Option<SocketAddr>) -> String {
 }
 
 /// Takes in the node's messages until it goes.
-async fn receive(inbound: &mut Streaming<NodeMessage>, intake: &Intake<'_>) {
+async fn receive(inbound: &mut Streaming<NodeMessage>, intake: &Intake<'_>, line: &Line) {
     while let Ok(Some(message)) = inbound.message().await {
         match message.kind {
             Some(node_message::Kind::Results(results)) => {
@@ -131,39 +131,54 @@ async fn receive(inbound: &mut Streaming<NodeMessage>, intake: &Intake<'_>) {
                     return;
                 }
             }
+            Some(node_message::Kind::CheckRun(run)) => line.ran(run),
             // A newer node may send more than this version knows.
             Some(node_message::Kind::Hello(_)) | None => {}
         }
     }
 }
 
-/// Sends node `name` its checks, now and after every reload that changes
-/// them, until the session is gone.
-async fn send_config(hub: &Hub, name: &str, tx: &mpsc::Sender<Result<HubMessage, Status>>) {
-    // Subscribed before the first read, so no reload is missed.
-    let mut reloaded = hub.reloaded.subscribe();
+/// Sends node `name` its checks and which of them are off, now and whenever
+/// they change, until the session is gone.
+async fn send_updates(hub: &Hub, name: &str, tx: &mpsc::Sender<Result<HubMessage, Status>>) {
+    // Subscribed before the first read, so no change is missed.
+    let mut changed = hub.nodes_changed.subscribe();
+    let send = async |kind| tx.send(Ok(HubMessage { kind: Some(kind) })).await.is_ok();
+    let mut paused = None;
+    let mut seen: Option<Arc<watcher_config::Config>> = None;
     let mut sent = None;
     loop {
-        let config = node_config(&hub.config(), name);
-        if sent.as_ref() != Some(&config) {
-            info!("sending node {name} its {} checks", config.jobs.len());
-            let states = hub.node_states(|node| node == name).into_iter();
-            let states = states.map(|(service, state)| KnownState {
-                service,
-                state: Some((&state).into()),
-            });
-            let message = HubMessage {
-                kind: Some(hub_message::Kind::Config(Config {
-                    states: states.collect(),
-                    ..config.clone()
-                })),
-            };
-            if tx.send(Ok(message)).await.is_err() {
+        // First, so that a new check that is off never runs.
+        let pause = hub.node_pause(name);
+        if paused.as_ref() != Some(&pause) {
+            if !send(hub_message::Kind::Pause(pause.clone())).await {
                 return;
             }
-            sent = Some(config);
+            paused = Some(pause);
         }
-        if reloaded.changed().await.is_err() {
+        let config = hub.config();
+        // Mostly only flags changed; then the checks need no comparing.
+        if !seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &config)) {
+            let checks = node_config(&config, name);
+            seen = Some(config);
+            if sent.as_ref() != Some(&checks) {
+                info!("sending node {name} its {} checks", checks.jobs.len());
+                let states = hub.node_states(|node| node == name).into_iter();
+                let states = states.map(|(service, state)| KnownState {
+                    service,
+                    state: Some((&state).into()),
+                });
+                let message = Config {
+                    states: states.collect(),
+                    ..checks.clone()
+                };
+                if !send(hub_message::Kind::Config(message)).await {
+                    return;
+                }
+                sent = Some(checks);
+            }
+        }
+        if changed.changed().await.is_err() {
             return;
         }
     }
@@ -260,7 +275,8 @@ impl Link for Service {
             })),
         };
         let _ = tx.send(Ok(welcome)).await;
-        let (id, closed) = self.hub.nodes.open(&name, &cert_fp);
+        let line = Line::new(tx.clone());
+        let (id, closed) = self.hub.nodes.open(&name, &cert_fp, line.clone());
         info!(
             "node {name} connected from {} (version {}, host {})",
             peer(address),
@@ -274,9 +290,9 @@ impl Link for Service {
             // The session lasts until the node goes or the hub ends it.
             let why = tokio::select! {
                 why = closed => why.ok(),
-                () = receive(&mut inbound, &intake) => None,
+                () = receive(&mut inbound, &intake, &line) => None,
                 () = store_results(&store, results, &name, waiting, &tx) => None,
-                () = send_config(&hub, &name, &tx) => None,
+                () = send_updates(&hub, &name, &tx) => None,
             };
             // Whatever it still had to send comes later: notify what is
             // known now.

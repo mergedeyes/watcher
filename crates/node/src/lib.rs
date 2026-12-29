@@ -39,12 +39,13 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Code, Status, Streaming};
 use tracing::{info, warn};
+use watcher_exec::run_with;
 use watcher_exec::scheduler::{Control, Event, schedule};
-use watcher_exec::ssh::Pool;
+use watcher_exec::ssh::{self, Pool};
 use watcher_proto::link_client::LinkClient;
 use watcher_proto::{
-    Config, HUB_NAME, Hello, HubMessage, JoinRequest, JoinToken, NodeMessage, fingerprint,
-    hub_address, hub_message, hub_url, node_message,
+    Config, HUB_NAME, Hello, HubMessage, JoinRequest, JoinToken, NodeMessage, Pause, RunCheck,
+    fingerprint, hub_address, hub_message, hub_url, node_message,
 };
 use watcher_store::Record;
 
@@ -59,6 +60,8 @@ const CA: &str = "ca.pem";
 const CONFIG: &str = "config.pb";
 /// The last state of every service.
 const STATES: &str = "states.pb";
+/// The last [`Pause`] from the hub, encoded.
+const PAUSE: &str = "pause.pb";
 /// Results the hub doesn't have yet.
 const SPOOL: &str = "spool";
 /// Disk space for them, the same as a sink's default. Beyond it, the oldest
@@ -190,7 +193,7 @@ pub async fn join(url: &str, token: &JoinToken, data_dir: &Path) -> Result<Joine
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let replaced = joined(data_dir);
     // Checks and states from an earlier hub or name are not this node's.
-    for name in [CONFIG, STATES] {
+    for name in [CONFIG, STATES, PAUSE] {
         match std::fs::remove_file(dir.join(name)) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                 return Err(err)
@@ -227,19 +230,35 @@ fn write(path: &Path, data: &[u8], private: bool) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// The checks the hub sent last, if any.
-fn stored_config(data_dir: &Path) -> Config {
-    let path = files_dir(data_dir).join(CONFIG);
-    let config = match std::fs::read(&path) {
-        Ok(data) => Config::decode(data.as_slice()).map_err(|e| e.to_string()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+/// A message from the hub kept in file `name`; empty if there is none.
+fn stored<M: Message + Default>(data_dir: &Path, name: &str) -> M {
+    let path = files_dir(data_dir).join(name);
+    let message = match std::fs::read(&path) {
+        Ok(data) => M::decode(data.as_slice()).map_err(|e| e.to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return M::default(),
         Err(err) => Err(err.to_string()),
     };
-    // The hub sends them again, so this only matters while it is away.
-    config.unwrap_or_else(|err| {
-        warn!("cannot read the checks in {}: {err}", path.display());
-        Config::default()
+    // The hub sends it again, so this only matters while it is away.
+    message.unwrap_or_else(|err| {
+        warn!("cannot read {}: {err}", path.display());
+        M::default()
     })
+}
+
+/// Keeps a message from the hub in file `name` for the next start.
+fn keep_message(data_dir: &Path, name: &str, message: &impl Message) {
+    let path = files_dir(data_dir).join(name);
+    // Commands may hold passwords, so only the owner reads it.
+    if let Err(err) = write(&path, &message.encode_to_vec(), true) {
+        warn!("{err:#}; a restart needs the hub");
+    }
+}
+
+fn pause(p: Pause) -> Control {
+    Control::Pause {
+        all: p.all,
+        ids: p.services.into_iter().collect(),
+    }
 }
 
 /// A running node.
@@ -248,6 +267,33 @@ struct Node<'a> {
     control: mpsc::Sender<Control>,
     outbox: Outbox,
     states: States,
+    pool: Arc<Pool>,
+}
+
+impl Node<'_> {
+    async fn control(&self, control: Control) -> Result<()> {
+        let sent = self.control.send(control).await;
+        sent.map_err(|_| anyhow!("the scheduler is not running"))
+    }
+
+    /// Runs a check once for the hub, beside the schedule. The answer goes
+    /// nowhere if the session has ended by then.
+    fn run_check(&self, run: RunCheck, tx: &mpsc::Sender<NodeMessage>) {
+        let Some(job) = run.job else { return };
+        let job = jobs::job(job, &self.settings.path);
+        info!("running {} once for the hub", job.id);
+        let (pool, tx) = (self.pool.clone(), tx.clone());
+        tokio::spawn(async move {
+            let Some(command) = &job.command else { return };
+            let ran = match &job.remote {
+                Some(remote) => ssh::run(&pool, remote, command, &job.options).await,
+                None => run_with(command, &job.options, Some(&pool)).await,
+            };
+            let run = results::check_run(run.id, ran);
+            let kind = Some(node_message::Kind::CheckRun(run));
+            let _ = tx.send(NodeMessage { kind }).await;
+        });
+    }
 }
 
 /// The TLS settings for a session, from the files of `join`.
@@ -308,7 +354,7 @@ async fn session(host: &str, port: u16, node: &Node<'_>, connected: &mut bool) -
         None => bail!("the hub closed the connection right away"),
     };
     tokio::select! {
-        result = receive(&mut inbound, node) => {
+        result = receive(&mut inbound, node, &tx) => {
             result?.map_err(|status| ended(status, &url))
         }
         result = node.outbox.send(acked, &tx) => result,
@@ -320,6 +366,7 @@ async fn session(host: &str, port: u16, node: &Node<'_>, connected: &mut bool) -
 async fn receive(
     inbound: &mut Streaming<HubMessage>,
     node: &Node<'_>,
+    tx: &mpsc::Sender<NodeMessage>,
 ) -> Result<Result<(), Status>> {
     loop {
         let message = match inbound.message().await {
@@ -332,17 +379,18 @@ async fn receive(
             Some(hub_message::Kind::Config(mut config)) => {
                 info!("the hub sent {} checks", config.jobs.len());
                 let states = node.states.reload(&mut config);
-                let path = files_dir(&node.settings.data_dir).join(CONFIG);
-                // Commands may hold passwords, so only the owner reads it.
-                if let Err(err) = write(&path, &config.encode_to_vec(), true) {
-                    warn!("{err:#}; after a restart, checks wait for the hub");
-                }
+                keep_message(&node.settings.data_dir, CONFIG, &config);
                 let jobs = jobs(config, &node.settings.path);
-                let reload = Control::Reload { jobs, states };
-                if node.control.send(reload).await.is_err() {
-                    bail!("the scheduler is not running");
-                }
+                node.control(Control::Reload { jobs, states }).await?;
             }
+            Some(hub_message::Kind::Pause(off)) => {
+                keep_message(&node.settings.data_dir, PAUSE, &off);
+                node.control(pause(off)).await?;
+            }
+            Some(hub_message::Kind::RunNow(now)) => {
+                node.control(Control::RunNow(now.services)).await?;
+            }
+            Some(hub_message::Kind::RunCheck(run)) => node.run_check(run, tx),
             // A newer hub may send more than this version knows.
             Some(hub_message::Kind::Welcome(_)) | None => {}
         }
@@ -362,9 +410,9 @@ pub async fn run(
     let (host, port) = hub_address(url).map_err(|e| anyhow!(e))?;
     session_tls(&settings.data_dir)?;
 
-    let stored = stored_config(&settings.data_dir);
-    if !stored.jobs.is_empty() {
-        info!("starting with the hub's last {} checks", stored.jobs.len());
+    let last: Config = stored(&settings.data_dir, CONFIG);
+    if !last.jobs.is_empty() {
+        info!("starting with the hub's last {} checks", last.jobs.len());
     }
     let outbox = Outbox::open(&files_dir(&settings.data_dir).join(SPOOL), MAX_SPOOL)?;
     if outbox.pending() > 0 {
@@ -372,14 +420,17 @@ pub async fn run(
     }
     let states = States::load(files_dir(&settings.data_dir).join(STATES));
     // Secrets stay on the hub for now, so checks that need one fail.
-    let pool = Pool::unavailable("checks on nodes can't use secrets yet");
+    let pool = Arc::new(Pool::unavailable("checks on nodes can't use secrets yet"));
     let (control, control_rx) = mpsc::channel(64);
     let (events_tx, mut events) = mpsc::channel(256);
+    // Waits in the channel, so checks that are off don't run at the start.
+    let off = pause(stored(&settings.data_dir, PAUSE));
+    let _ = control.send(off).await;
     let scheduler = tokio::spawn(schedule(
-        jobs(stored, &settings.path),
+        jobs(last, &settings.path),
         states.all(),
         settings.max_concurrent,
-        Arc::new(pool),
+        pool.clone(),
         control_rx,
         events_tx,
     ));
@@ -389,6 +440,7 @@ pub async fn run(
         control,
         outbox,
         states,
+        pool,
     };
     let link = keep_link(&host, port, &node);
     tokio::pin!(link, shutdown);

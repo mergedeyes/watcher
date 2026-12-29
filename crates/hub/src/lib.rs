@@ -131,8 +131,9 @@ pub struct Hub {
     nodes: nodes::Registry,
     /// Which of their results went to live state.
     seen: node_results::Seen,
-    /// Signals a new configuration to the sessions of the nodes.
-    reloaded: watch::Sender<()>,
+    /// Tells the sessions of the nodes that the configuration changed, or
+    /// which checks are off.
+    nodes_changed: watch::Sender<()>,
     /// Runs of the discoveries.
     discovery: discovery::Runs,
 }
@@ -187,7 +188,7 @@ impl Hub {
             link: OnceLock::new(),
             nodes: nodes::Registry::default(),
             seen: node_results::Seen::default(),
-            reloaded: watch::Sender::new(()),
+            nodes_changed: watch::Sender::new(()),
             discovery: discovery::Runs::default(),
         })
     }
@@ -272,7 +273,7 @@ impl Hub {
             .clone()
     }
 
-    /// The states of services on hosts whose node is `wanted`, by
+    /// The states of services that run on a node that is `wanted`, by
     /// `host/service`, for whoever runs their checks next.
     pub fn node_states(&self, wanted: impl Fn(&str) -> bool) -> HashMap<String, ServiceState> {
         let live = self.read();
@@ -280,7 +281,7 @@ impl Hub {
         config
             .services
             .iter()
-            .filter(|s| config.host(s).node.as_deref().is_some_and(&wanted))
+            .filter(|s| node_config::node_of(config, s).is_some_and(&wanted))
             .filter_map(|s| Some((s.id.clone(), live.services.get(&s.id)?.state.clone())))
             .collect()
     }
@@ -299,7 +300,6 @@ impl Hub {
         // Host flags may now cover other services.
         self.sync_scheduler();
         self.changed();
-        self.reloaded.send_replace(());
         let _ = self.updates.send(Update::Reload);
     }
 
@@ -368,15 +368,15 @@ impl Hub {
 }
 
 /// Jobs for this instance's own scheduler. Commands are looked up in
-/// `check_dirs` first. With `nodes` (on a hub), hosts that name a node are
-/// left to it (see [`node_config`]); without, there is nobody else to check
-/// them, so all services run here.
+/// `check_dirs` first. With `nodes` (on a hub), the checks of hosts that
+/// name a node are left to it (see [`node_config`]); without, there is nobody
+/// else to run them, so all services run here.
 pub fn jobs(config: &Config, check_dirs: &CheckDirs, nodes: bool) -> Vec<Job> {
     let path: Arc<std::ffi::OsStr> = check_dirs.search_path().as_os_str().into();
     config
         .services
         .iter()
-        .filter(|s| !nodes || config.host(s).node.is_none())
+        .filter(|s| !nodes || node_config::node_of(config, s).is_none())
         .map(|service| {
             let settings = &service.settings;
             Job {

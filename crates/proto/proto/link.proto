@@ -40,6 +40,7 @@ message NodeMessage {
   oneof kind {
     Hello hello = 1;
     Results results = 2;
+    CheckRun check_run = 3;
   }
 }
 
@@ -56,6 +57,9 @@ message HubMessage {
     Welcome welcome = 1;
     Config config = 2;
     Ack ack = 3;
+    Pause pause = 4;
+    RunNow run_now = 5;
+    RunCheck run_check = 6;
   }
 }
 
@@ -71,7 +75,8 @@ message Welcome {
 }
 
 // The checks the node runs, all of them: a job that is no longer listed
-// stops. Sent after Welcome and again whenever they change.
+// stops. Sent after Welcome and again whenever they change. Passive
+// services stay on the hub, where their results are submitted.
 message Config {
   repeated Job jobs = 1;
   // The last states the hub knows of these services, for a node that
@@ -95,30 +100,26 @@ message States {
 message Job {
   // `host/service`.
   string id = 1;
-  // Results come from outside; there is no command. Said on its own, since
-  // a node also finds no command when it doesn't know the kind yet.
-  bool passive = 2;
+  // Always set; a node that finds none doesn't know the kind yet.
   oneof command {
-    Argv argv = 3;
+    Argv argv = 2;
     // A script for `/bin/sh -c`.
-    string shell = 4;
-    Builtin builtin = 5;
+    string shell = 3;
+    Builtin builtin = 4;
   }
   // Set when the command runs on the host, over SSH.
-  Remote remote = 6;
-  uint64 timeout_ms = 7;
-  Format format = 8;
+  Remote remote = 5;
+  uint64 timeout_ms = 6;
+  Format format = 7;
   // By metric name.
-  map<string, Thresholds> thresholds = 9;
-  uint64 interval_ms = 10;
-  uint64 retry_interval_ms = 11;
-  uint32 max_attempts = 12;
+  map<string, Thresholds> thresholds = 8;
+  uint64 interval_ms = 9;
+  uint64 retry_interval_ms = 10;
+  uint32 max_attempts = 11;
   // Gives its host its UP/DOWN state.
-  bool host_check = 13;
-  // Passive checks: how long a result stays valid.
-  optional uint64 freshness_ms = 14;
+  bool host_check = 12;
   // Flap detection; off when not set.
-  Flap flap = 15;
+  Flap flap = 13;
 }
 
 // A program and its arguments, run without a shell.
@@ -263,4 +264,39 @@ enum State {
   STATE_WARNING = 1;
   STATE_CRITICAL = 2;
   STATE_UNKNOWN = 3;
+}
+
+// The checks that are off; replaces what was sent before. Sent before the
+// first Config and whenever it changes. The node keeps it on disk.
+message Pause {
+  // All checks.
+  bool all = 1;
+  // `host/service`.
+  repeated string services = 2;
+}
+
+// Run these checks now, also if they are off.
+message RunNow {
+  repeated string services = 1;
+}
+
+// Run a check once and send its output back, without recording a result.
+message RunCheck {
+  // Comes back in CheckRun.
+  uint64 id = 1;
+  Job job = 2;
+}
+
+message CheckRun {
+  uint64 id = 1;
+  oneof termination {
+    int32 exited = 2;
+    int32 signaled = 3;
+    uint64 timed_out_ms = 4;
+    // The check could not be started.
+    string failed = 5;
+  }
+  string stdout = 6;
+  string stderr = 7;
+  uint64 duration_ns = 8;
 }

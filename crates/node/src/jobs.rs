@@ -21,7 +21,7 @@ pub fn jobs(config: proto::Config, path: &Arc<OsStr>) -> Vec<Job> {
     config.jobs.into_iter().map(|j| job(j, path)).collect()
 }
 
-fn job(job: proto::Job, path: &Arc<OsStr>) -> Job {
+pub(crate) fn job(job: proto::Job, path: &Arc<OsStr>) -> Job {
     // Problems of any part end up in the command.
     let mut problem = None;
     let mut keep = |r: Result<(), String>| {
@@ -61,7 +61,6 @@ fn job(job: proto::Job, path: &Arc<OsStr>) -> Job {
         copy: r.copy,
     });
     let command = match job.command {
-        _ if job.passive => None,
         Some(Command::Argv(argv)) => Some(CommandLine::Argv(argv.args)),
         Some(Command::Shell(script)) => Some(CommandLine::Shell(script)),
         Some(Command::Builtin(b)) => match builtin(b) {
@@ -98,7 +97,8 @@ fn job(job: proto::Job, path: &Arc<OsStr>) -> Job {
         retry_interval: Duration::from_millis(job.retry_interval_ms),
         max_attempts: job.max_attempts,
         host_check: job.host_check,
-        freshness: job.freshness_ms.map(Duration::from_millis),
+        // Only for passive services, which stay on the hub.
+        freshness: None,
         flap: job.flap.map(|f| FlapThresholds {
             low: f.low,
             high: f.high,
@@ -187,15 +187,8 @@ mod tests {
         });
         let why = unsupported(proto::Job {
             command: Some(smtp),
-            ..job.clone()
-        });
-        assert!(why.contains("smtp"), "{why}");
-
-        let passive = run(proto::Job {
-            command: None,
-            passive: true,
             ..job
         });
-        assert_eq!(passive.command, None);
+        assert!(why.contains("smtp"), "{why}");
     }
 }

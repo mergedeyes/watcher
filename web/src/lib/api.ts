@@ -199,7 +199,8 @@ export interface ProcessInfo {
 	checks: boolean;
 	hosts: number;
 	services: number;
-	scheduler: { jobs: number; running: number; paused: number; passive: number };
+	/** The hub's own checks; `on_nodes`: checks that nodes run. */
+	scheduler: { jobs: number; running: number; paused: number; passive: number; on_nodes: number };
 	results: { last_1m: number; last_5m: number; last_15m: number };
 	acknowledged: number;
 	muted: number;

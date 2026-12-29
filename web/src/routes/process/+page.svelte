@@ -90,6 +90,9 @@
 				<table class="grid kv">
 					<tbody>
 						<tr><th>Scheduled Checks</th><td>{count(info.scheduler.jobs - info.scheduler.passive)} active, {count(info.scheduler.passive)} passive</td></tr>
+						{#if info.scheduler.on_nodes}
+							<tr><th>Checks on Nodes</th><td>{count(info.scheduler.on_nodes)}</td></tr>
+						{/if}
 						<tr><th>Running Now</th><td>{count(info.scheduler.running)}</td></tr>
 						<tr><th>Checks Off</th><td>{count(info.scheduler.paused)}</td></tr>
 						<tr><th>Results</th><td>{count(info.results.last_1m)} / {count(info.results.last_5m)} / {count(info.results.last_15m)} <span class="muted">last 1 / 5 / 15 min</span></td></tr>

@@ -1,6 +1,7 @@
 //! Results as the link carries them.
 
-use watcher_core::{Format, MetricResult, State, StateType};
+use watcher_core::{Format, MetricResult, State, StateType, Termination};
+use watcher_exec::Execution;
 use watcher_proto as proto;
 use watcher_store::Record;
 
@@ -33,6 +34,25 @@ pub fn to_proto(seq: u64, record: &Record) -> proto::Record {
             hard: c.hard,
         }),
         flap: record.flap,
+    }
+}
+
+/// The output of a check the hub asked for.
+pub(crate) fn check_run(id: u64, ran: Execution) -> proto::CheckRun {
+    use proto::check_run::Termination as Sent;
+    proto::CheckRun {
+        id,
+        termination: Some(match ran.output.termination {
+            Termination::Exited(code) => Sent::Exited(code),
+            Termination::Signaled(signal) => Sent::Signaled(signal),
+            Termination::TimedOut(after) => {
+                Sent::TimedOutMs(u64::try_from(after.as_millis()).unwrap_or(u64::MAX))
+            }
+            Termination::Failed(why) => Sent::Failed(why),
+        }),
+        stdout: ran.output.stdout,
+        stderr: ran.output.stderr,
+        duration_ns: u64::try_from(ran.duration.as_nanos()).unwrap_or(u64::MAX),
     }
 }
 

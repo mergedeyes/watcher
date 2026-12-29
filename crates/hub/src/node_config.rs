@@ -10,12 +10,20 @@ use watcher_exec::{Builtin, CommandLine};
 use watcher_proto as proto;
 use watcher_proto::job::Command;
 
-/// The checks of the hosts with `node = "<node>"`, without their states.
+/// The node that runs `service`, if it isn't the hub itself. Passive
+/// services have nothing to run: their results are submitted to the hub,
+/// which also needs no link to the node to take them.
+pub(crate) fn node_of<'a>(config: &'a Config, service: &Service) -> Option<&'a str> {
+    let node = config.host(service).node.as_deref();
+    node.filter(|_| service.command.is_some())
+}
+
+/// The checks that run on `node`, without their states.
 pub fn node_config(config: &Config, node: &str) -> proto::Config {
     let jobs = config
         .services
         .iter()
-        .filter(|s| config.host(s).node.as_deref() == Some(node))
+        .filter(|s| node_of(config, s) == Some(node))
         .map(|s| job(config, s))
         .collect();
     proto::Config {
@@ -24,7 +32,7 @@ pub fn node_config(config: &Config, node: &str) -> proto::Config {
     }
 }
 
-fn job(config: &Config, service: &Service) -> proto::Job {
+pub(crate) fn job(config: &Config, service: &Service) -> proto::Job {
     let settings = &service.settings;
     let command = service.command.as_ref().and_then(|command| match command {
         CommandLine::Argv(args) => Some(Command::Argv(proto::Argv { args: args.clone() })),
@@ -35,7 +43,6 @@ fn job(config: &Config, service: &Service) -> proto::Job {
     });
     proto::Job {
         id: service.id.clone(),
-        passive: service.command.is_none(),
         command,
         remote: remote(config, service).map(|r| proto::Remote {
             address: r.target.address,
@@ -67,7 +74,6 @@ fn job(config: &Config, service: &Service) -> proto::Job {
         retry_interval_ms: ms(settings.retry_interval),
         max_attempts: settings.max_attempts,
         host_check: config.is_host_check(service),
-        freshness_ms: settings.freshness.map(ms),
         flap: settings.flap.map(|f| proto::Flap {
             low: f.low,
             high: f.high,

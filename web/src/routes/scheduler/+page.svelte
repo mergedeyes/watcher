@@ -5,6 +5,8 @@
 	import { live } from '#lib/live.svelte.ts';
 
 	let queue = $state<Scheduled[]>([]);
+	/** Checks that nodes run on their own schedule, so not in the list. */
+	let onNodes = $state(0);
 	let query = $state('');
 	let error = $state<string | null>(null);
 
@@ -12,9 +14,10 @@
 	$effect(() => {
 		void live.now;
 		void live.reloads;
-		api.scheduler(2000).then(
-			(q) => {
+		Promise.all([api.scheduler(2000), api.process()]).then(
+			([q, info]) => {
 				queue = q;
+				onNodes = info.scheduler.on_nodes;
 				error = null;
 			},
 			(e) => (error = e instanceof Error ? e.message : String(e))
@@ -52,7 +55,10 @@
 	</div>
 	{#if error}<p class="notice error">{error}</p>{/if}
 	<section class="panel">
-		<div class="panel-title">Checks <span class="muted">{count(shown.length)}</span></div>
+		<div class="panel-title">
+			Checks
+			<span class="muted">{count(shown.length)}{onNodes ? ` · ${count(onNodes)} on nodes, not listed` : ''}</span>
+		</div>
 		{#if shown.length === 0}
 			<div class="empty">No checks.</div>
 		{:else}
