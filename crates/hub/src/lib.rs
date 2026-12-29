@@ -12,6 +12,7 @@ mod link;
 mod list;
 mod locks;
 mod node_config;
+mod node_results;
 mod nodes;
 mod ops;
 pub mod ssh;
@@ -36,6 +37,7 @@ pub use auth::AuthSettings;
 pub use config::{ConfigFiles, Reload};
 pub use link::serve as serve_node_link;
 pub use node_config::node_config;
+pub use node_results::{NodeResults, ResultSinks};
 pub use nodes::{NodeLink, TOKEN_TTL, check_name, join_command, new_join_token};
 pub use ops::{DowntimeChange, OpenProblem};
 pub use ssh::{StoreVault, remote};
@@ -127,6 +129,8 @@ pub struct Hub {
     link: OnceLock<NodeLink>,
     /// Nodes connected right now.
     nodes: nodes::Registry,
+    /// Which of their results went to live state.
+    seen: node_results::Seen,
     /// Signals a new configuration to the sessions of the nodes.
     reloaded: watch::Sender<()>,
     /// Runs of the discoveries.
@@ -182,6 +186,7 @@ impl Hub {
             summary: Mutex::new(None),
             link: OnceLock::new(),
             nodes: nodes::Registry::default(),
+            seen: node_results::Seen::default(),
             reloaded: watch::Sender::new(()),
             discovery: discovery::Runs::default(),
         })

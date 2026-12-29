@@ -17,7 +17,9 @@ use watcher_config::{
 use watcher_core::StateType;
 use watcher_exec::scheduler::{Control, Event, schedule};
 use watcher_exec::ssh::Pool;
-use watcher_hub::{AuthSettings, ConfigFiles, Hub, StoreVault, jobs, specs};
+use watcher_hub::{
+    AuthSettings, ConfigFiles, Hub, NodeResults, ResultSinks, StoreVault, jobs, specs,
+};
 use watcher_notify::{
     DowntimeChange, Message, Notifier, OpenProblem, Repeats, Sent, setup_warnings,
 };
@@ -272,8 +274,15 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
             }
         },
     };
+    let (live_tx, mut node_results) = mpsc::channel(64);
     let link = match node_link {
-        Some(plan) => Some(crate::node_cmd::start_link(&hub, plan, storage.is_some())?),
+        Some(plan) => {
+            let results = storage.as_ref().map(|s| ResultSinks {
+                live: live_tx,
+                ids: s.ids.subscribe(),
+            });
+            Some(crate::node_cmd::start_link(&hub, plan, results)?)
+        }
         None => None,
     };
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -304,6 +313,7 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
         check_dirs: &check_dirs,
         nodes,
         host_checks: host_checks(&config),
+        late: HashMap::new(),
     };
     // Downtimes starting and ending (windows are per minute).
     let mut downtimes = tokio::time::interval(Duration::from_secs(15));
@@ -316,6 +326,7 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
     loop {
         tokio::select! {
             Some(event) = events.recv() => running.record(event, args.all),
+            Some(results) = node_results.recv() => running.record_node(results, args.all),
             _ = downtimes.tick() => running.downtimes().await,
             _ = repeats.tick() => running.repeats(),
             _ = leases.tick() => hub.sweep_leases(),
@@ -421,12 +432,66 @@ struct Running<'a> {
     nodes: bool,
     /// Ids of the services that give their host UP/DOWN.
     host_checks: HashSet<String>,
+    /// By node and service: what to notify once all results a node had
+    /// buffered are there.
+    late: HashMap<String, HashMap<String, Event>>,
 }
 
 impl Running<'_> {
     fn record(&mut self, event: Event, all: bool) {
         print_event(&event, all);
         self.hub.record(&event);
+        self.notify(&event);
+        let record = Record {
+            host_check: self.host_checks.contains(&event.id),
+            service: event.id,
+            result: event.result,
+            state: event.state,
+            change: event.change,
+            duration: event.duration,
+            flap: event.flap,
+        };
+        self.sinks.record(&record);
+        if let Some(storage) = &mut self.storage {
+            storage.record(record);
+        }
+    }
+
+    /// Records results of a node, which the node link stores itself. After
+    /// an outage of the link, many arrive at once: they notify the state
+    /// they lead to, not each change on the way.
+    fn record_node(&mut self, results: NodeResults, all: bool) {
+        let late = self.late.entry(results.node).or_default();
+        for record in results.records {
+            self.sinks.record(&record);
+            let event = Event {
+                id: record.service,
+                result: record.result,
+                duration: record.duration,
+                state: record.state,
+                change: record.change,
+                flap: record.flap,
+            };
+            print_event(&event, all);
+            self.hub.record(&event);
+            let event = match late.remove(&event.id) {
+                Some(earlier) => earlier.merge(event),
+                None => event,
+            };
+            late.insert(event.id.clone(), event);
+        }
+        if results.more {
+            return;
+        }
+        let mut events: Vec<Event> = std::mem::take(late).into_values().collect();
+        events.sort_by_key(|e| e.state.last_check);
+        for event in &events {
+            self.notify(event);
+        }
+    }
+
+    /// Hands a confirmed change or flapping to the notifier.
+    fn notify(&self, event: &Event) {
         if event.change.is_some_and(|c| c.hard) || event.flap.is_some() {
             if let Some(why) = self.hub.suppressed(&event.id, event.state.state) {
                 info!("no notification for {}: {why}", event.id);
@@ -440,19 +505,6 @@ impl Running<'_> {
                     event.id
                 );
             }
-        }
-        let record = Record {
-            host_check: self.host_checks.contains(&event.id),
-            service: event.id,
-            result: event.result,
-            state: event.state,
-            change: event.change,
-            duration: event.duration,
-            flap: event.flap,
-        };
-        self.sinks.record(&record);
-        if let Some(storage) = &mut self.storage {
-            storage.record(record);
         }
     }
 

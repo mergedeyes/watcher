@@ -5,6 +5,7 @@ use crate::Hub;
 use crate::api::ApiError;
 use crate::auth::{CurrentUser, admin_user};
 use crate::ca::Ca;
+use crate::node_results::ResultSinks;
 use crate::view::time;
 use axum::extract::{Extension, Json, Path, State};
 use axum::http::StatusCode;
@@ -29,6 +30,7 @@ pub struct NodeLink {
     pub ca: Arc<Ca>,
     /// `https://host:port`, for the join command.
     pub url: String,
+    pub results: ResultSinks,
 }
 
 /// An open session of a node.

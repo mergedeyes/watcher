@@ -3,6 +3,7 @@
 
 use crate::Hub;
 use crate::node_config::node_config;
+use crate::node_results::{Intake, NodeResults, source, store as store_results};
 use crate::nodes::NodeLink;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -34,6 +35,9 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// `watcher node remove` ends a connection, and `last_seen` is updated.
 const SWEEP: Duration = Duration::from_secs(60);
 
+/// Nodes send about 1 MiB of results at a time; a single one can be larger.
+const MAX_MESSAGE: usize = 16 << 20;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Serves the node link on `listener`. Needs [`Hub::enable_nodes`] and a
@@ -59,10 +63,13 @@ pub fn serve(hub: Arc<Hub>, listener: std::net::TcpListener) -> Result<JoinHandl
         .map_err(|e| format!("node link TLS: {e}"))?
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
-        .add_service(LinkServer::new(Service {
-            hub: hub.clone(),
-            store: store.clone(),
-        }));
+        .add_service(
+            LinkServer::new(Service {
+                hub: hub.clone(),
+                store: store.clone(),
+            })
+            .max_decoding_message_size(MAX_MESSAGE),
+        );
     let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     tokio::spawn(sweep(hub, store));
     Ok(tokio::spawn(async move {
@@ -113,6 +120,21 @@ fn internal(err: watcher_store::Error) -> Status {
 /// `host` or `host:port` of a peer, for logs.
 fn peer(addr: Option<SocketAddr>) -> String {
     addr.map_or("an unknown address".into(), |a| a.to_string())
+}
+
+/// Takes in the node's messages until it goes.
+async fn receive(inbound: &mut Streaming<NodeMessage>, intake: &Intake<'_>) {
+    while let Ok(Some(message)) = inbound.message().await {
+        match message.kind {
+            Some(node_message::Kind::Results(results)) => {
+                if intake.receive(results).await.is_err() {
+                    return;
+                }
+            }
+            // A newer node may send more than this version knows.
+            Some(node_message::Kind::Hello(_)) | None => {}
+        }
+    }
 }
 
 /// Sends node `name` its checks, now and after every reload that changes
@@ -215,12 +237,18 @@ impl Link for Service {
             .node_connected(&name, &hello.version, &hello.hostname, ip.as_deref())
             .await
             .map_err(internal)?;
+        let acked = self
+            .store
+            .progress(&source(&name))
+            .await
+            .map_err(internal)?;
 
         let (tx, rx) = mpsc::channel(16);
         let welcome = HubMessage {
             kind: Some(hub_message::Kind::Welcome(Welcome {
                 name: name.clone(),
                 version: VERSION.into(),
+                acked,
             })),
         };
         let _ = tx.send(Ok(welcome)).await;
@@ -233,13 +261,23 @@ impl Link for Service {
         );
         let (hub, store) = (self.hub.clone(), self.store.clone());
         tokio::spawn(async move {
-            // The session lasts until the node goes or the hub ends it; the
-            // node's messages carry nothing else yet.
+            let results = &hub.link.get().expect("serve checked it").results;
+            let (intake, waiting) = Intake::new(&hub, results, &name, acked);
+            // The session lasts until the node goes or the hub ends it.
             let why = tokio::select! {
                 why = closed => why.ok(),
-                _ = async { while let Ok(Some(_)) = inbound.message().await {} } => None,
+                () = receive(&mut inbound, &intake) => None,
+                () = store_results(&store, results, &name, waiting, &tx) => None,
                 () = send_config(&hub, &name, &tx) => None,
             };
+            // Whatever it still had to send comes later: notify what is
+            // known now.
+            let end = NodeResults {
+                node: name.clone(),
+                records: Vec::new(),
+                more: false,
+            };
+            let _ = results.live.send(end).await;
             match why {
                 Some(why) => {
                     info!("closed the connection of node {name}: {why}");

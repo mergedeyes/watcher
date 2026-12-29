@@ -39,6 +39,7 @@ message JoinReply {
 message NodeMessage {
   oneof kind {
     Hello hello = 1;
+    Results results = 2;
   }
 }
 
@@ -54,6 +55,7 @@ message HubMessage {
   oneof kind {
     Welcome welcome = 1;
     Config config = 2;
+    Ack ack = 3;
   }
 }
 
@@ -63,6 +65,9 @@ message Welcome {
   string name = 1;
   // Watcher version of the hub.
   string version = 2;
+  // The last result of this node the hub has stored; 0 for none. The node
+  // goes on after it, also when it lost its buffer and would start over.
+  uint64 acked = 3;
 }
 
 // The checks the node runs, all of them: a job that is no longer listed
@@ -153,4 +158,95 @@ enum Format {
   FORMAT_NAGIOS = 1;
   FORMAT_KEY_VALUE = 2;
   FORMAT_JSON = 3;
+}
+
+// Check results, oldest first. The node keeps them on disk until the hub
+// acknowledges them, and sends them again after a lost connection.
+message Results {
+  repeated Record records = 1;
+  // More results from before this connection follow. The hub holds back
+  // notifications until they are all there, so that it tells what is wrong
+  // now and not everything that happened in between.
+  bool more = 2;
+}
+
+// The hub has stored all results up to `seq`.
+message Ack {
+  uint64 seq = 1;
+}
+
+// One result and the state it led to.
+message Record {
+  // Increases with every result of the node; gaps are results it had to
+  // drop.
+  uint64 seq = 1;
+  // `host/service`.
+  string service = 2;
+  uint64 duration_ns = 3;
+  // The result: the worst of the plugin's state and the metrics' states.
+  State result = 4;
+  State plugin_state = 5;
+  string message = 6;
+  string long_output = 7;
+  // Not set if the output was not parsed.
+  optional Format format = 8;
+  repeated Metric metrics = 9;
+  // The service after this result.
+  ServiceState state = 10;
+  // Set when the state or its type changed.
+  StateChange change = 11;
+  // The service started (true) or stopped (false) flapping.
+  optional bool flap = 12;
+}
+
+message Metric {
+  string name = 1;
+  // In the normalized unit, as are the thresholds.
+  double value = 2;
+  string unit = 3;
+  map<string, string> labels = 4;
+  optional string warn = 5;
+  optional string crit = 6;
+  optional double min = 7;
+  optional double max = 8;
+  // Not set for metrics without thresholds.
+  optional State state = 9;
+  // Thresholds in the output, before the configuration's replaced them.
+  optional string perf_warn = 10;
+  optional string perf_crit = 11;
+}
+
+// Times are nanoseconds since 1970.
+message ServiceState {
+  State state = 1;
+  bool hard = 2;
+  uint32 attempt = 3;
+  int64 last_check_ns = 4;
+  int64 last_change_ns = 5;
+  int64 last_hard_change_ns = 6;
+  // Recent states, two bits each, for flap detection.
+  uint64 history = 7;
+  uint32 history_len = 8;
+  bool flapping = 9;
+}
+
+message StateChange {
+  // Not set for the first result of a service.
+  StateAndType from = 1;
+  StateAndType to = 2;
+  // A confirmed change, which notifies.
+  bool hard = 3;
+}
+
+message StateAndType {
+  State state = 1;
+  bool hard = 2;
+}
+
+// Numbered like plugin exit codes.
+enum State {
+  STATE_OK = 0;
+  STATE_WARNING = 1;
+  STATE_CRITICAL = 2;
+  STATE_UNKNOWN = 3;
 }

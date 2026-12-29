@@ -68,6 +68,36 @@ pub struct Event {
     pub flap: Option<bool>,
 }
 
+impl Event {
+    /// This event and a `later` one of the same service as one: what
+    /// changed from before this one until after `later`. For results that
+    /// arrive late, together, when only their outcome is still news.
+    pub fn merge(self, later: Event) -> Event {
+        let hard = |e: &Event| e.change.filter(|c| c.hard);
+        let (before, after) = (hard(&self), hard(&later));
+        let flap = match (self.flap, later.flap) {
+            // Started and stopped again, or the other way round.
+            (Some(_), Some(_)) => None,
+            (earlier, later) => later.or(earlier),
+        };
+        // The state must fit the change: without a confirmed change or
+        // flapping, `later` may already be in an unconfirmed state.
+        let mut event = match after.is_some() || later.flap.is_some() {
+            true => later,
+            false => self,
+        };
+        event.change = match (before, after) {
+            (Some(first), Some(last)) => Some(StateChange {
+                from: first.from,
+                ..last
+            }),
+            (first, last) => last.or(first),
+        };
+        event.flap = flap;
+        event
+    }
+}
+
 /// Requests to a running scheduler.
 #[derive(Debug)]
 pub enum Control {
@@ -477,6 +507,62 @@ mod tests {
         let i = Duration::from_secs(60);
         assert_eq!(spread("a/b", i), spread("a/b", i));
         assert!(spread("a/b", i) < i);
+    }
+
+    /// Late results notify what they lead to.
+    #[test]
+    fn merged_events() {
+        use State::{Critical, Ok, Warning};
+        /// The events of `results` after a confirmed OK, merged.
+        fn merged(results: &[State]) -> Event {
+            let time = SystemTime::UNIX_EPOCH;
+            let (mut state, _) = ServiceState::first(Ok, 2, false, time);
+            let events = results.iter().map(|&s| {
+                let change = state.apply(s, 2, false, time);
+                let flap = state.detect_flapping(Some(FlapThresholds {
+                    low: 60.0,
+                    high: 90.0,
+                }));
+                let output = RawOutput {
+                    termination: Termination::Exited(s.exit_code()),
+                    stdout: "text".into(),
+                    stderr: String::new(),
+                };
+                Event {
+                    id: "h/s".into(),
+                    result: evaluate(&output, Format::Nagios, &BTreeMap::new()),
+                    duration: Duration::ZERO,
+                    state: state.clone(),
+                    change,
+                    flap,
+                }
+            });
+            events.reduce(Event::merge).unwrap()
+        }
+        let change = |results: &[State]| {
+            let e = merged(results);
+            e.change.map(|c| {
+                assert_eq!(e.state.state, c.to.0, "the state fits the change");
+                (c.from.map(|f| f.0), c.to.0, c.hard)
+            })
+        };
+        // Confirmed on the way and still there.
+        assert_eq!(
+            change(&[Critical, Critical, Critical]),
+            Some((Some(Critical), Critical, true))
+        );
+        // A problem that came and went: from OK (a soft state counts as OK
+        // before) to OK.
+        let gone = merged(&[Critical, Critical, Ok]).change.unwrap();
+        assert_eq!(gone.from, Some((Critical, StateType::Soft)));
+        assert_eq!(gone.to, (Ok, StateType::Hard));
+        // An unconfirmed problem after a confirmed recovery isn't news.
+        assert_eq!(
+            change(&[Critical, Critical, Ok, Warning]),
+            Some((Some(Critical), Ok, true))
+        );
+        // Nothing confirmed at all.
+        assert!(!merged(&[Critical, Ok]).change.is_some_and(|c| c.hard));
     }
 
     #[tokio::test]

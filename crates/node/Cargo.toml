@@ -25,6 +25,7 @@ tracing.workspace = true
 watcher-core.workspace = true
 watcher-exec.workspace = true
 watcher-proto.workspace = true
+watcher-store.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
@@ -34,7 +35,6 @@ sqlx.workspace = true
 tower.workspace = true
 watcher-config.workspace = true
 watcher-hub.workspace = true
-watcher-store.workspace = true
 
 [lints]
 workspace = true

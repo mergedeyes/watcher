@@ -9,18 +9,20 @@ use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tower::ServiceExt;
 use watcher_config::{CheckDirs, Config, load_dir};
 use watcher_exec::scheduler::Event;
 use watcher_hub::ca::Ca;
-use watcher_hub::{AuthSettings, Hub, NodeLink, new_join_token, serve_node_link};
+use watcher_hub::{
+    AuthSettings, Hub, NodeLink, NodeResults, ResultSinks, new_join_token, serve_node_link,
+};
 use watcher_node::Settings;
 use watcher_proto::{JoinToken, fingerprint};
-use watcher_store::Store;
+use watcher_store::{Record, Store};
 
 async fn database(test: &str) -> Option<String> {
     let admin = std::env::var("WATCHER_TEST_POSTGRES_URL").ok()?;
@@ -65,6 +67,50 @@ fn config(text: &str) -> Arc<Config> {
     let loaded = load_dir(&dir).unwrap_or_else(|errors| panic!("{errors:?}"));
     std::fs::remove_dir_all(&dir).unwrap();
     Arc::new(loaded.config)
+}
+
+/// A hub with its node link.
+struct Running {
+    hub: Arc<Hub>,
+    hub_url: String,
+    server: tokio::task::JoinHandle<()>,
+    /// What goes to live state and notifications.
+    live: mpsc::Receiver<NodeResults>,
+}
+
+/// Starts a hub on `port` (0: any), as after a restart: everything it knows
+/// about nodes is in `store`.
+async fn start_hub(config: Arc<Config>, store: &Arc<Store>, ca: &Arc<Ca>, port: u16) -> Running {
+    let (hosts, services) = watcher_hub::specs(&config);
+    let ids = store.sync(&hosts, &services).await.unwrap();
+    // Nothing schedules here, so requests to a scheduler go nowhere.
+    let (control, _) = mpsc::channel(1);
+    let hub = Hub::new(
+        config,
+        HashMap::new(),
+        control,
+        Some(store.clone()),
+        AuthSettings::OFF,
+    );
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hub_url = format!("https://127.0.0.1:{port}");
+    let (live_tx, live) = mpsc::channel(1000);
+    hub.enable_nodes(NodeLink {
+        ca: ca.clone(),
+        url: hub_url.clone(),
+        results: ResultSinks {
+            live: live_tx,
+            ids: watch::Sender::new(Arc::new(ids)).subscribe(),
+        },
+    });
+    let server = serve_node_link(hub.clone(), listener).unwrap();
+    Running {
+        hub,
+        hub_url,
+        server,
+        live,
+    }
 }
 
 async fn call(hub: &Arc<Hub>, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -119,24 +165,7 @@ async fn join_connect_rejoin_remove() {
     let hub_dir = temp_dir("hub");
     let node_dir = temp_dir("node");
     let ca = Arc::new(Ca::open_or_create(&hub_dir).unwrap());
-    let (control, _rx) = mpsc::channel(1);
-    let hub = Hub::new(
-        Arc::new(Config::default()),
-        HashMap::new(),
-        control,
-        Some(store.clone()),
-        AuthSettings::OFF,
-    );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let hub_url = format!(
-        "https://127.0.0.1:{}",
-        listener.local_addr().unwrap().port()
-    );
-    hub.enable_nodes(NodeLink {
-        ca: ca.clone(),
-        url: hub_url.clone(),
-    });
-    serve_node_link(hub.clone(), listener).unwrap();
+    let Running { hub, hub_url, .. } = start_hub(Arc::default(), &store, &ca, 0).await;
 
     // Added on the hub: a join token and the command for the node.
     let (status, added) = call(
@@ -331,24 +360,12 @@ async fn a_node_runs_the_checks_of_its_hosts() {
     let store = Arc::new(Store::connect(&url).await.unwrap());
     let (hub_dir, node_dir) = (temp_dir("checks-hub"), temp_dir("checks-node"));
     let ca = Arc::new(Ca::open_or_create(&hub_dir).unwrap());
-    let (control, _rx) = mpsc::channel(16);
-    let hub = Hub::new(
-        site_a("first"),
-        HashMap::new(),
-        control,
-        Some(store.clone()),
-        AuthSettings::OFF,
-    );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let hub_url = format!(
-        "https://127.0.0.1:{}",
-        listener.local_addr().unwrap().port()
-    );
-    hub.enable_nodes(NodeLink {
-        ca: ca.clone(),
-        url: hub_url.clone(),
-    });
-    let server = serve_node_link(hub.clone(), listener).unwrap();
+    let Running {
+        hub,
+        hub_url,
+        server,
+        ..
+    } = start_hub(site_a("first"), &store, &ca, 0).await;
     let (token, _) = new_join_token(&store, &ca, "site-a", false).await.unwrap();
     watcher_node::join(&hub_url, &token, &node_dir)
         .await
@@ -458,4 +475,182 @@ services = ["disk"]
     let central = watcher_hub::jobs(&config, &dirs, true);
     assert!(!central.is_empty());
     assert!(central.iter().all(|j| j.id.starts_with("central/")));
+}
+
+/// Records a node's results from its own point of view.
+fn recording(hub_url: &str, dir: &Path, seen: &Arc<Mutex<Vec<Record>>>) -> oneshot::Sender<()> {
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (hub_url, settings, seen) = (hub_url.to_string(), settings(dir), seen.clone());
+    tokio::spawn(async move {
+        let on_event = |e: &Event| {
+            seen.lock().unwrap().push(Record {
+                service: e.id.clone(),
+                result: e.result.clone(),
+                state: e.state.clone(),
+                change: e.change,
+                duration: e.duration,
+                flap: e.flap,
+                host_check: e.id.ends_with("/alive"),
+            });
+        };
+        let shutdown = async {
+            let _ = stopped.await;
+        };
+        watcher_node::run(&hub_url, &settings, on_event, shutdown)
+            .await
+            .unwrap();
+    });
+    stop
+}
+
+/// Collects live results until there are `count`, and whether each message
+/// said that more follow.
+async fn collect(live: &mut mpsc::Receiver<NodeResults>, count: usize) -> (Vec<Record>, Vec<bool>) {
+    let (mut records, mut more) = (Vec::new(), Vec::new());
+    let all = async {
+        while records.len() < count {
+            let results = live.recv().await.expect("the hub runs");
+            assert_eq!(results.node, "site-a");
+            if !results.records.is_empty() {
+                records.extend(results.records);
+                more.push(results.more);
+            }
+        }
+    };
+    let done = tokio::time::timeout(Duration::from_secs(20), all).await;
+    assert!(done.is_ok(), "{} of {count} results", records.len());
+    (records, more)
+}
+
+async fn samples(store: &Store) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM samples")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+/// Every result arrives as the node saw it, once, also across an outage of
+/// the hub.
+#[tokio::test]
+async fn results_reach_the_hub_once() {
+    let Some(url) = database("results").await else {
+        eprintln!("skipped: set WATCHER_TEST_POSTGRES_URL");
+        return;
+    };
+    let store = Arc::new(Store::connect(&url).await.unwrap());
+    let (hub_dir, node_dir) = (temp_dir("results-hub"), temp_dir("results-node"));
+    let ca = Arc::new(Ca::open_or_create(&hub_dir).unwrap());
+    // Two metrics with all that a metric can have, one sample each, and a
+    // service that keeps changing its state.
+    let script = hub_dir.join("alive.sh");
+    std::fs::write(&script, "s=$(date +%s)\necho seconds=$s\nexit $((s % 3))\n").unwrap();
+    let config = config(
+        &r#"
+[check.app]
+command = "printf 'WARNING - slow | time=250ms;100;~:500;0;1000 used=5GB;@1GB:9GB\\nmore text\\n'; exit 1"
+shell = true
+interval = "1s"
+retry_interval = "1s"
+max_attempts = 2
+thresholds = { time = { crit = "> 2s" } }
+
+[check.alive]
+command = "sh SCRIPT"
+shell = true
+interval = "1s"
+retry_interval = "1s"
+
+[service.app]
+check = "app"
+[service.alive]
+check = "alive"
+
+[[host]]
+name = "remote"
+address = "192.0.2.1"
+node = "site-a"
+host_check = "alive"
+services = ["app"]
+"#
+        .replace("SCRIPT", script.to_str().unwrap()),
+    );
+    // The first hub runs apart, so that it can go away like a killed process.
+    let process = tokio::runtime::Runtime::new().unwrap();
+    let start = {
+        let (url, config, ca) = (url.clone(), config.clone(), ca.clone());
+        async move {
+            let store = Arc::new(Store::connect(&url).await.unwrap());
+            start_hub(config, &store, &ca, 0).await
+        }
+    };
+    let mut first = process.spawn(start).await.unwrap();
+    let port = first.hub_url.rsplit(':').next().unwrap().parse().unwrap();
+    let (token, _) = new_join_token(&store, &ca, "site-a", false).await.unwrap();
+    watcher_node::join(&first.hub_url, &token, &node_dir)
+        .await
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stop = recording(&first.hub_url, &node_dir, &seen);
+    let (mut arrived, _) = collect(&mut first.live, 6).await;
+    let live = arrived
+        .iter()
+        .find(|r| r.service == "remote/app")
+        .expect("a result of each service");
+    assert_eq!(live.result.metrics.len(), 2);
+
+    // The hub goes away; the node goes on, and is itself restarted.
+    process.shutdown_background();
+    while let Ok(results) = first.live.try_recv() {
+        arrived.extend(results.records);
+    }
+    let before = arrived.len();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let _ = stop.send(());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let waiting = seen.lock().unwrap().len();
+    assert!(waiting >= before + 4, "{waiting} results, {before} arrived");
+    let mut second = start_hub(config, &store, &ca, port).await;
+    let stop = recording(&second.hub_url, &node_dir, &seen);
+    let (late, more) = collect(&mut second.live, waiting - before + 2).await;
+    assert_eq!(more.last(), Some(&false), "the backlog ends: {more:?}");
+
+    let seen_now = || seen.lock().unwrap().clone();
+    let all = seen_now();
+    assert_eq!(arrived[..], all[..before]);
+    // What the first hub had shown but not stored yet comes again; nothing
+    // is missing.
+    let start = all.iter().position(|r| *r == late[0]).unwrap();
+    assert!(start <= before, "results {before} to {start} are missing");
+    let arrived = &all[..start + late.len()];
+    assert_eq!(late[..], arrived[start..]);
+
+    // Stored once each: two samples per result of app, one of alive.
+    let expected =
+        |records: &[Record]| -> i64 { records.iter().map(|r| r.result.metrics.len() as i64).sum() };
+    let mut stored = samples(&store).await;
+    for _ in 0..100 {
+        if stored >= expected(arrived) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stored = samples(&store).await;
+    }
+    // The node goes on meanwhile, so there may be more by now.
+    let (least, most) = (expected(arrived), expected(&seen_now()));
+    assert!(
+        (least..=most).contains(&stored),
+        "{stored} samples for {least} to {most}"
+    );
+    let _ = stop.send(());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let distinct: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM (SELECT DISTINCT series_id, ts FROM samples) s")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    let stored = samples(&store).await;
+    assert_eq!(distinct, stored, "a sample was stored twice");
+    for dir in [hub_dir, node_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
