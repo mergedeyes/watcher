@@ -345,6 +345,8 @@ Admins only.
 | `POST config/edit-many` | The same for several objects, for example clones. |
 | `POST config/preview` | Validate file changes and show their effect. |
 | `POST config/apply` | Write file changes and reload. |
+| `GET config/export` | The config files as a zip. `muted=true` turns off every notify rule in the copy. |
+| `POST config/import` | Turn a zip into file changes, for `preview` and `apply`. Writes nothing. `replace=true` also deletes the files that aren't in the zip. |
 | `GET config/locks` | Who is editing which file. |
 | `PUT config/locks/{path}` | Take or renew the edit lease on a file. |
 | `DELETE config/locks/{path}?lease=…` | Give the lease up. |
@@ -386,6 +388,23 @@ curl -X POST -H "Authorization: Bearer $T" -H 'content-type: application/json' \
   -d '{"changes": [{"path": "ui/hosts.toml", "base": "…", "text": "…"}]}' \
   .../api/v1/config/apply
 ```
+
+### Export and import
+
+The zip is the request body of the import. It answers with `changes`, and
+with `skipped`: the files in the zip that aren't config files.
+
+```sh
+curl -H "Authorization: Bearer $T" -o config.zip '.../api/v1/config/export?muted=true'
+curl -X POST -H "Authorization: Bearer $T" --data-binary @config.zip \
+  '.../api/v1/config/import?replace=true'
+# → {"changes": [{"path": "hosts.toml", "base": "…", "text": "…"}], "skipped": []}
+```
+
+What the zip has and what it leaves out:
+[Copying the configuration to another server](../guides/configuration.md#copying-the-configuration-to-another-server).
+
+### Fields of an edit
 
 | Edit body field | Description |
 |---|---|

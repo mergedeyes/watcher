@@ -16,6 +16,7 @@ mod ops;
 pub mod ssh;
 mod stream;
 pub mod totp;
+mod transfer;
 mod ui;
 mod view;
 

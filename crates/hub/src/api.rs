@@ -3,8 +3,8 @@
 
 use crate::list::{self, HostList, HostQuery, ServiceList, ServiceQuery};
 use crate::view::{SeriesView, ServiceDetail};
-use crate::{Hub, auth, config, discovery, nodes, ops, ssh, stream};
-use axum::extract::{Path, Query, State as AxState};
+use crate::{Hub, auth, config, discovery, nodes, ops, ssh, stream, transfer};
+use axum::extract::{DefaultBodyLimit, Path, Query, State as AxState};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -113,8 +113,20 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/api/v1/config/tree/{kind}/{*name}", get(config::tree))
         .route("/api/v1/config/edit", post(config::edit))
         .route("/api/v1/config/edit-many", post(config::edit_many))
-        .route("/api/v1/config/preview", post(config::preview))
-        .route("/api/v1/config/apply", post(config::apply))
+        // An import can be the whole configuration.
+        .route(
+            "/api/v1/config/preview",
+            post(config::preview).layer(DefaultBodyLimit::max(transfer::MAX_SIZE)),
+        )
+        .route(
+            "/api/v1/config/apply",
+            post(config::apply).layer(DefaultBodyLimit::max(transfer::MAX_SIZE)),
+        )
+        .route("/api/v1/config/export", get(transfer::export))
+        .route(
+            "/api/v1/config/import",
+            post(transfer::import).layer(DefaultBodyLimit::max(transfer::MAX_SIZE)),
+        )
         .route("/api/v1/config/locks", get(config::locks))
         .route(
             "/api/v1/config/locks/{*path}",

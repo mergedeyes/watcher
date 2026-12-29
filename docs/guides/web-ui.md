@@ -224,6 +224,11 @@ of it, or the check, for a group the group form.
 **Files** lists the config files and has an editor that validates as you
 type. It marks errors at the line and summarizes what would change.
 
+**Download** on the Files page saves all config files as a zip, and
+**Download Muted** saves a copy that sends no notifications. **Import**
+reads such a zip and shows what would change before you apply it. See
+[Copying the configuration to another server](configuration.md#copying-the-configuration-to-another-server).
+
 **Conflicts:** if a file changed on disk after you opened it, the editor
 shows the differences. You can revert single chunks, use the version on
 disk, or keep yours.

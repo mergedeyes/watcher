@@ -89,6 +89,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Certificate dates and names for the built-in tls check.
 x509-parser = "0.18"
+# Export and import of the object files; only deflate, as every zip tool has it.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

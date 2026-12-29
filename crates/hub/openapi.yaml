@@ -1229,6 +1229,52 @@ paths:
                   diagnostics: { type: array, items: { $ref: "#/components/schemas/Problem" } }
         "423": { $ref: "#/components/responses/Locked" }
 
+  /config/export:
+    get:
+      summary: Download the object files as a zip (admins)
+      description: |
+        The files as they are on disk, with their paths below the object
+        directory. Without `watcher.toml` and without what is in the
+        database (secrets, users, downtimes, history). Contacts can hold
+        tokens in plain text.
+      parameters:
+        - { name: muted, in: query, description: "Turn off every notify rule in the copy (`enabled = false`). 400 if a file can't be parsed.", schema: { type: boolean, default: false } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+
+  /config/import:
+    post:
+      summary: The changes that bring the object files to what is in a zip (admins)
+      description: |
+        Writes nothing: pass the changes to `config/preview` or
+        `config/apply`. Files in the zip that aren't object files are left
+        out and listed as `skipped`. At most 64 MiB.
+      parameters:
+        - { name: replace, in: query, description: Also delete the files that aren't in the zip, schema: { type: boolean, default: false } }
+      requestBody:
+        required: true
+        content:
+          application/zip:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  changes: { type: array, items: { $ref: "#/components/schemas/Change" } }
+                  skipped: { type: array, items: { type: string } }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+
   /config/locks:
     get:
       summary: Who is editing which object file (admins)

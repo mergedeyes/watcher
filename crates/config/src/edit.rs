@@ -423,6 +423,43 @@ pub fn edit_many(dir: &Path, edits: &[Edit]) -> Result<Vec<Change>, EditError> {
         .collect())
 }
 
+/// `text` with every notify rule turned off, for a copy of the
+/// configuration that must not notify anyone. Rules that were on get a
+/// comment, to tell them from those that were off before.
+pub fn mute(text: &str) -> Result<String, EditError> {
+    let parse_error = |message: &str| EditError::Parse {
+        path: String::new(),
+        message: message.to_string(),
+    };
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| parse_error(e.message()))?;
+    let off = |table: &dyn TableLike| table.get("enabled").and_then(Item::as_bool) == Some(false);
+    match doc.get_mut(Kind::Notify.key()) {
+        None => {}
+        Some(Item::ArrayOfTables(rules)) => {
+            for rule in rules.iter_mut().filter(|r| !off(*r)) {
+                let mut value = toml_edit::Value::from(false);
+                value
+                    .decor_mut()
+                    .set_suffix("  # turned off by Download Muted");
+                rule.insert("enabled", Item::Value(value));
+            }
+        }
+        // `notify = [{ ... }]`: no room for a comment.
+        Some(Item::Value(toml_edit::Value::Array(rules))) => {
+            for rule in rules.iter_mut() {
+                let rule = rule
+                    .as_inline_table_mut()
+                    .ok_or_else(|| parse_error("notify: expected tables"))?;
+                rule.insert("enabled", false.into());
+            }
+        }
+        Some(_) => return Err(parse_error("notify: expected [[notify]]")),
+    }
+    Ok(doc.to_string())
+}
+
 /// The object an edit changes.
 #[derive(Clone, Copy)]
 enum Target<'a> {
@@ -743,6 +780,30 @@ max_attempts = 3
 [contact.oncall]
 email = ["ops@example.com"]
 "#;
+
+    #[test]
+    fn mute_turns_off_every_rule() {
+        let text = "# Contacts\n[contact.ops]\nemail = \"ops@example.com\"\n\n\
+                    [[notify]]\ncontacts = [\"ops\"]  # everything\n  [notify.hosts]\n  name = \"web*\"\n\n\
+                    [[notify]]\nname = \"late\"\nenabled = true\n\n\
+                    [[notify]]\nname = \"old\"\nenabled = false\n";
+        assert_eq!(
+            mute(text).unwrap(),
+            "# Contacts\n[contact.ops]\nemail = \"ops@example.com\"\n\n\
+             [[notify]]\ncontacts = [\"ops\"]  # everything\n\
+             enabled = false  # turned off by Download Muted\n  [notify.hosts]\n  name = \"web*\"\n\n\
+             [[notify]]\nname = \"late\"\nenabled = false  # turned off by Download Muted\n\n\
+             [[notify]]\nname = \"old\"\nenabled = false\n"
+        );
+        let inline = mute("notify = [{ contacts = [\"ops\"] }, { enabled = true }]\n").unwrap();
+        let rules: Table = inline.parse().unwrap();
+        for rule in rules["notify"].as_array().unwrap() {
+            assert_eq!(rule["enabled"].as_bool(), Some(false), "{inline}");
+        }
+        // Without rules, nothing changes; a broken file is refused.
+        assert_eq!(mute("[service.x]\n").unwrap(), "[service.x]\n");
+        assert!(mute("[[notify]\n").is_err());
+    }
 
     #[test]
     fn update_keeps_comments_and_untouched_objects() {

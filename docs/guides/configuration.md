@@ -257,3 +257,41 @@ web UI shows the differences before you save (see
 
 Lock files of editors that crashed are ignored: Watcher checks whether the
 process that wrote the lock file still runs.
+
+## Copying the configuration to another server
+
+You need admin rights on both servers. In the web UI:
+
+1. On the old server, open Configuration → Files and click **Download**, or
+   **Download Muted** if the old server keeps running.
+2. On the new server, open Configuration → Files, click **Import** and
+   choose the zip.
+3. If the new server's own files should go, check **Delete files that are
+   not in the zip**.
+4. Click **Preview**. It lists what would be added, changed and removed,
+   and any errors. Nothing is written yet.
+5. Click **Apply**.
+
+**Download Muted** is for a test server, or for running two servers side by
+side while you move: otherwise both would notify everyone. In the copy,
+every [notify rule](../objects/notify.md) is turned off with
+`enabled = false`. The server you download from keeps notifying. To turn
+the rules on later, remove the lines that end in
+`# turned off by Download Muted`. Rules that were off before don't have
+this comment.
+
+Files with the same path are replaced by the import; other files stay,
+unless you check the box in step 3. If the same object is then in two
+files, for example the host `web01`, the preview shows an error. Check the
+box, or remove one of them.
+
+Not in the zip:
+
+| What | How to move it |
+|---|---|
+| `watcher.toml` | Copy it by hand and adjust it: it has the database, addresses and SMTP server of this machine. |
+| Secrets, users, downtimes, acknowledgements, history | They are in the database. Copy the database, together with `secret.key` from [`data_dir`](../reference/watcher-toml.md#top-level): without this file, the [secrets](ssh.md#secrets) can't be read. |
+| Your own check scripts | Copy the check directories. |
+
+**Keep the zip private.** Contacts can have tokens and webhook addresses
+in them, for example for Slack or Telegram.
