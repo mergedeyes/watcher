@@ -373,6 +373,11 @@ pub const INFO: [Info; 11] = [
                 ),
                 "24",
             ),
+            var(
+                "exclude",
+                VarKind::Text,
+                "IDs of VMs and containers that need no backup job, comma-separated: 116, 120.",
+            ),
         ],
     },
     Info {

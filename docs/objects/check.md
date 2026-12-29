@@ -585,7 +585,7 @@ containers.
 | `proxmox-node` | CPU, memory, swap, load, I/O wait, root file system and uptime of a node. | CRITICAL if the node is offline. Set [thresholds](#thresholds) for the rest. | `cpu`, `memory`, `swap` (only with swap), `iowait`, `rootfs` (all %), `memory_used`, `load1`, `load5`, `load15`, `uptime` |
 | `proxmox-storage` | How full each storage is. | WARNING or CRITICAL by `warn` and `crit`. CRITICAL if a storage isn't available. | per storage: its name (%) and `<name>_used` (bytes) |
 | `proxmox-guest` | One VM or container: whether it runs, and its load. | CRITICAL if it doesn't run. Templates are OK. | `cpu`, `memory` (%), `memory_used`, `disk` (% of containers), `uptime`, and the totals since start `netin`, `netout`, `diskread`, `diskwrite` |
-| `proxmox-backup` | Backup tasks of the last `hours`, and guests that no backup job includes. | CRITICAL if a backup failed. WARNING if one had warnings, none ran at all, or a guest is in no backup job. | `backups_ok`, `backups_warning`, `backups_failed`, `guests_without_backup` |
+| `proxmox-backup` | Backup tasks of the last `hours`, and guests that no backup job includes. | CRITICAL if a backup failed. WARNING if one had warnings, none ran at all, or a guest that isn't in `exclude` is in no backup job. | `backups_ok`, `backups_warning`, `backups_failed`, `guests_without_backup` |
 | `proxmox-updates` | Pending package updates on a node. | WARNING or CRITICAL by `warn` and `crit`. | `updates` |
 
 Their vars:
@@ -600,6 +600,7 @@ Their vars:
 | `crit` | `proxmox-storage` | `90` | CRITICAL at this percentage used. |
 | `vmid` | `proxmox-guest` | the host's `proxmox.vmid` | The ID of the VM or container. |
 | `hours` | `proxmox-backup` | `24` | How many hours back to look for backups. |
+| `exclude` | `proxmox-backup` | | IDs of VMs and containers that need no backup job, comma-separated, for example `116, 120`. They don't give a WARNING and don't count in `guests_without_backup`. A backup of them that fails is still reported. |
 | `warn` | `proxmox-updates` | `1` | WARNING at this many pending updates; `0` never warns. |
 | `crit` | `proxmox-updates` | | CRITICAL at this many pending updates. |
 

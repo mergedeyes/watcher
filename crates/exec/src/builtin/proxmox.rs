@@ -11,7 +11,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -45,7 +45,11 @@ pub enum Mode {
     /// One VM or container: running or not, and its load.
     Guest { vmid: u32 },
     /// Failed or missing backups, and guests no backup job covers.
-    Backup { hours: u32 },
+    Backup {
+        hours: u32,
+        /// Guests that are left out of backups on purpose.
+        exclude: BTreeSet<u32>,
+    },
     /// Pending package updates on a node.
     Updates { warn: u32, crit: Option<u32> },
 }
@@ -157,10 +161,26 @@ impl Proxmox {
                     }
                 }
             }
-            "proxmox-backup" => match vars.number("hours", 24)? {
-                h @ 1..=8784 => Mode::Backup { hours: h as u32 },
-                h => return Err(format!("vars.hours {h}: expected 1 to 8784 (a year)")),
-            },
+            "proxmox-backup" => {
+                let hours = match vars.number("hours", 24)? {
+                    h @ 1..=8784 => h as u32,
+                    h => return Err(format!("vars.hours {h}: expected 1 to 8784 (a year)")),
+                };
+                let exclude = vars
+                    .get("exclude")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(|id| match id.parse::<u32>() {
+                        Ok(vmid) if vmid >= 100 => Ok(vmid),
+                        _ => Err(format!(
+                            "vars.exclude {id:?}: expected IDs from 100 up, comma-separated"
+                        )),
+                    })
+                    .collect::<Result<_, String>>()?;
+                Mode::Backup { hours, exclude }
+            }
             "proxmox-updates" => {
                 let count = |key: &str| -> Result<Option<u32>, String> {
                     vars.get(key)
@@ -225,7 +245,9 @@ impl Proxmox {
                 crit,
             } => storages(api, self.node.as_deref(), storage.as_deref(), *warn, *crit).await,
             Mode::Guest { vmid } => guest(api, *vmid).await,
-            Mode::Backup { hours } => backup(api, self.node.as_deref(), *hours).await,
+            Mode::Backup { hours, exclude } => {
+                backup(api, self.node.as_deref(), *hours, exclude).await
+            }
             Mode::Updates { warn, crit } => {
                 updates(api, &self.node(api).await?, *warn, *crit).await
             }
@@ -268,7 +290,13 @@ impl fmt::Display for Proxmox {
                 write!(f, " warn={warn}% crit={crit}%")?;
             }
             Mode::Guest { vmid } => write!(f, " vmid={vmid}")?,
-            Mode::Backup { hours } => write!(f, " hours={hours}")?,
+            Mode::Backup { hours, exclude } => {
+                write!(f, " hours={hours}")?;
+                if !exclude.is_empty() {
+                    let ids: Vec<String> = exclude.iter().map(u32::to_string).collect();
+                    write!(f, " exclude={}", ids.join(","))?;
+                }
+            }
             Mode::Updates { warn, crit } => {
                 write!(f, " warn={warn}")?;
                 if let Some(c) = crit {
@@ -704,7 +732,12 @@ async fn guest(api: &Api<'_>, vmid: u32) -> Result<Report, String> {
     Ok(report)
 }
 
-async fn backup(api: &Api<'_>, node: Option<&str>, hours: u32) -> Result<Report, String> {
+async fn backup(
+    api: &Api<'_>,
+    node: Option<&str>,
+    hours: u32,
+    exclude: &BTreeSet<u32>,
+) -> Result<Report, String> {
     let nodes = match node {
         Some(n) => vec![n.to_string()],
         None => node_names(api).await?,
@@ -759,8 +792,11 @@ async fn backup(api: &Api<'_>, node: Option<&str>, hours: u32) -> Result<Report,
         report.raise(1);
         report.text = format!("no backups ran {window}");
     }
-    // Guests that no backup job includes at all.
-    let uncovered = api.list("/cluster/backup-info/not-backed-up").await?;
+    // Guests that no backup job includes at all. Only the ones named in
+    // `exclude` are left out, not every guest a job excludes: one excluded
+    // by accident still warns.
+    let mut uncovered = api.list("/cluster/backup-info/not-backed-up").await?;
+    uncovered.retain(|g| !number(g, "vmid").is_some_and(|id| exclude.contains(&(id as u32))));
     if !uncovered.is_empty() {
         report.raise(1);
         let list: Vec<String> = uncovered
@@ -1581,6 +1617,37 @@ mod tests {
             out.starts_with("PROXMOX WARNING - no backups ran in the last 168 h|"),
             "{out}"
         );
+    }
+
+    #[tokio::test]
+    async fn backup_exclude() {
+        let ok = r#"{"data":[{"type":"vzdump","id":"","node":"pve","starttime":1794610800,"status":"OK"}]}"#;
+        let failed = r#"{"data":[{"type":"vzdump","id":"116","node":"pve","starttime":1794610800,"status":"job errors"}]}"#;
+        let uncovered = r#"{"data":[{"vmid":101,"type":"qemu","name":"opnsense"},
+            {"vmid":116,"type":"lxc","name":"scratch"}]}"#;
+        let routes = |tasks| {
+            [
+                ("/nodes", 200, NODES),
+                ("/nodes/pve/tasks", 200, tasks),
+                ("/cluster/backup-info/not-backed-up", 200, uncovered),
+            ]
+        };
+        // Only the named guest is left out, also from the metric.
+        let vars = [("exclude", "116")];
+        let (code, out) = check(&routes(ok), "pve", "proxmox-backup", &vars).await;
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("; 1 guest(s) in no backup job: 101 opnsense|"),
+            "{out}"
+        );
+        assert!(out.contains(" guests_without_backup=1;;;0"), "{out}");
+        let vars = [("exclude", "116, 101")];
+        let (code, out) = check(&routes(ok), "pve", "proxmox-backup", &vars).await;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains(" guests_without_backup=0;;;0"), "{out}");
+        // A backup of it that ran and failed still counts.
+        let (code, out) = check(&routes(failed), "pve", "proxmox-backup", &vars).await;
+        assert_eq!(code, 2, "{out}");
     }
 
     #[tokio::test]
