@@ -53,7 +53,8 @@ Single server:
   freshness of passive results.
 - **Configuration:** files and web UI, services, groups, `for_each`, Config
   Tree, validation with file and line, reload on save, edit locks between
-  the web UI, `watcher config edit` and editors on the server.
+  the web UI, `watcher config edit` and editors on the server, download and
+  import as a zip.
 - **Web UI:** Tactical Overview, hosts, services, problems, groups, alert
   history, graphs, configuration forms and file editor.
 - **Operations:** acknowledgements, one-off and recurring downtimes, muted

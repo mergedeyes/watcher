@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { api, type Change } from '#lib/api.ts';
+	import ApplyDialog from '#lib/ApplyDialog.svelte';
 	import { config, fileHref } from '#lib/config.svelte.ts';
 	import ConfigHead from '#lib/ConfigHead.svelte';
 	import { live } from '#lib/live.svelte.ts';
@@ -38,19 +40,85 @@
 		if (!p.endsWith('.toml')) p += '.toml';
 		goto(fileHref(p));
 	}
+
+	let error = $state<string | null>(null);
+
+	async function download(muted: boolean) {
+		error = null;
+		try {
+			const { name, blob } = await api.exportConfig(muted);
+			const a = document.createElement('a');
+			a.href = URL.createObjectURL(blob);
+			a.download = name;
+			a.click();
+			URL.revokeObjectURL(a.href);
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	let importing = $state(false);
+	let zip = $state<FileList | null>(null);
+	let replace = $state(false);
+	let changes = $state<Change[] | null>(null);
+	/** What the last import did or left out. */
+	let note = $state<string | null>(null);
+
+	async function upload(event: SubmitEvent) {
+		event.preventDefault();
+		const file = zip?.[0];
+		if (!file) return;
+		error = null;
+		note = null;
+		try {
+			const r = await api.importConfig(file, replace);
+			if (r.skipped.length) note = `Not config files, skipped: ${r.skipped.join(', ')}`;
+			if (r.changes.length) changes = r.changes;
+			else note = ['No changes.', note].filter(Boolean).join(' ');
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	function imported(applied: boolean) {
+		changes = null;
+		if (!applied) return;
+		importing = false;
+		zip = null;
+		replace = false;
+		config.load();
+	}
 </script>
 
 <div class="content">
 	<div class="page-head">
 		<h1>Files <span class="muted">{config.overview?.files.length ?? ''}</span></h1>
-		{#if config.writable}
-			<form class="new" onsubmit={create}>
-				<input class="mono" placeholder="path, e.g. hosts/db.toml" bind:value={path} aria-label="New file path" />
-				<button type="submit" class="btn primary">New File</button>
-			</form>
-		{/if}
+		<span class="head-actions">
+			<button type="button" class="btn" onclick={() => download(false)}>Download</button>
+			<button type="button" class="btn" title="All notify rules turned off in the copy" onclick={() => download(true)}>Download Muted</button>
+			{#if config.writable}
+				<button type="button" class="btn" aria-expanded={importing} onclick={() => (importing = !importing)}>Import</button>
+				<form class="new" onsubmit={create}>
+					<input class="mono" placeholder="path, e.g. hosts/db.toml" bind:value={path} aria-label="New file path" />
+					<button type="submit" class="btn primary">New File</button>
+				</form>
+			{/if}
+		</span>
 	</div>
 	<ConfigHead />
+	{#if error}<p class="notice problem" role="alert">{error}</p>{/if}
+	{#if note}<p class="notice" role="status">{note}</p>{/if}
+
+	{#if importing}
+		<section class="panel">
+			<div class="panel-title">Import</div>
+			<form class="import" onsubmit={upload}>
+				<input type="file" accept=".zip,application/zip" required bind:files={zip} aria-label="Zip file" />
+				<label><input type="checkbox" bind:checked={replace} /> Delete files that are not in the zip</label>
+				<button type="submit" class="btn primary">Preview</button>
+			</form>
+		</section>
+	{/if}
 
 	{#if config.overview}
 		<section class="panel">
@@ -84,7 +152,29 @@
 	{/if}
 </div>
 
+<ApplyDialog
+	{changes}
+	title="Import"
+	onclose={imported}
+	onconflict={(c) => {
+		changes = null;
+		error = `${c.error}. Preview again.`;
+	}}
+/>
+
 <style>
+	.import {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px 16px;
+		padding: 10px 12px;
+	}
+
+	.problem {
+		border-color: var(--crit);
+	}
+
 	.editing {
 		color: var(--unknown);
 		font-weight: 600;

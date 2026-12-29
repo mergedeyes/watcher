@@ -35,6 +35,7 @@ watcher-core.workspace = true
 watcher-exec.workspace = true
 watcher-proto.workspace = true
 watcher-store.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true

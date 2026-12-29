@@ -639,7 +639,8 @@ export function setUnauthorizedHandler(handler: () => void) {
 	onUnauthorized = handler;
 }
 
-async function get<T>(path: string, init?: RequestInit): Promise<T> {
+/** The response, or an ApiError for anything but 2xx. */
+async function request(path: string, init?: RequestInit): Promise<Response> {
 	const res = await fetch(`/api/v1${path}`, init);
 	if (!res.ok) {
 		if (res.status === 401 && !path.startsWith('/auth/')) onUnauthorized();
@@ -653,6 +654,11 @@ async function get<T>(path: string, init?: RequestInit): Promise<T> {
 		}
 		throw new ApiError(res.status, message, body);
 	}
+	return res;
+}
+
+async function get<T>(path: string, init?: RequestInit): Promise<T> {
+	const res = await request(path, init);
 	if (res.status === 204) return undefined as T;
 	return res.json();
 }
@@ -785,6 +791,19 @@ export const api = {
 	/** What selectors match in the running config, with why. */
 	match: (kind: 'host' | 'service', selectors: unknown[]) =>
 		send<{ total: number; matches: { name: string; why: string }[] }>('POST', '/config/match', { kind, selectors }),
+	/** The object files as a zip; `muted` turns off all notify rules in it. */
+	exportConfig: async (muted: boolean) => {
+		const res = await request(`/config/export?${params({ muted })}`);
+		const name = res.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1];
+		return { name: name ?? 'watcher-config.zip', blob: await res.blob() };
+	},
+	/** The changes an uploaded zip makes; nothing is written. `replace`: delete files not in it. */
+	importConfig: (zip: Blob, replace: boolean) =>
+		get<{ changes: Change[]; skipped: string[] }>(`/config/import?${params({ replace })}`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/zip' },
+			body: zip
+		}),
 	preview: (changes: Change[]) => send<Preview>('POST', '/config/preview', { changes }),
 	apply: (changes: Change[]) =>
 		get<{ changes: Changes; diagnostics: Problem[] }>('/config/apply', {

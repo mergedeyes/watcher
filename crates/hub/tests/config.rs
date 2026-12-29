@@ -512,3 +512,112 @@ async fn files_open_in_an_editor() {
     let status = s.hub.clone().router().oneshot(req).await.unwrap().status();
     assert_eq!(status, StatusCode::OK);
 }
+
+/// The body of a request as bytes, for zips.
+async fn bytes(hub: &Arc<Hub>, method: &str, uri: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+    let req = Request::builder().method(method).uri(uri);
+    let resp = hub
+        .clone()
+        .router()
+        .oneshot(req.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, body.to_vec())
+}
+
+fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in files {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+const NOTIFY: &str =
+    "[contact.ops]\nemail = \"ops@example.com\"\n\n[[notify]]\ncontacts = [\"ops\"]\n";
+
+#[tokio::test]
+async fn exports_and_imports() {
+    let from = setup("export", ConfigMode::Files);
+    std::fs::create_dir_all(from.dir.join("ui")).unwrap();
+    std::fs::write(from.dir.join("ui/notify.toml"), NOTIFY).unwrap();
+    let (status, plain) = bytes(&from.hub, "GET", "/api/v1/config/export", vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, muted) = bytes(&from.hub, "GET", "/api/v1/config/export?muted=true", vec![]).await;
+    // Muting is only in the copy.
+    let on_disk = std::fs::read_to_string(from.dir.join("ui/notify.toml")).unwrap();
+    assert_eq!(on_disk, NOTIFY);
+
+    let mut to = setup("import", ConfigMode::Hybrid);
+    std::fs::write(to.dir.join("old.toml"), "[[host]]\nname = \"old\"\n").unwrap();
+    let import = |uri: &'static str, zip: Vec<u8>| {
+        let hub = to.hub.clone();
+        async move {
+            let (status, body) = bytes(&hub, "POST", uri, zip).await;
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
+    // hosts.toml is the same on both, so only the new file is a change.
+    let (status, result) = import("/api/v1/config/import", plain).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result["changes"],
+        json!([{ "path": "ui/notify.toml", "base": null, "text": NOTIFY }])
+    );
+    assert!(!to.dir.join("ui/notify.toml").exists());
+
+    let (_, result) = import("/api/v1/config/import?replace=true", muted).await;
+    assert_eq!(result["changes"][0]["path"], "old.toml");
+    assert_eq!(result["changes"][0]["text"], Value::Null);
+    let body = json!({ "changes": result["changes"] });
+    let (status, applied) = call(&to.hub, "POST", "/api/v1/config/apply", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["changes"]["contacts"]["added"], json!(["ops"]));
+    assert!(to.reloads.try_recv().is_ok());
+    assert!(!to.dir.join("old.toml").exists());
+    let config = load_dir(&to.dir).unwrap().config;
+    assert!(config.notify.iter().all(|r| !r.enabled) && !config.notify.is_empty());
+}
+
+#[tokio::test]
+async fn import_takes_only_object_files() {
+    let s = setup("import-names", ConfigMode::Hybrid);
+    let import = |zip: Vec<u8>| {
+        let hub = s.hub.clone();
+        async move {
+            let (status, body) = bytes(&hub, "POST", "/api/v1/config/import", zip).await;
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
+    let zip = zip_of(&[
+        ("a.toml", ""),
+        ("../escape.toml", ""),
+        ("/etc/x.toml", ""),
+        ("__MACOSX/._a.toml", ""),
+        ("README.txt", ""),
+    ]);
+    let (status, result) = import(zip).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(result["skipped"].as_array().unwrap().len(), 4);
+
+    let (status, _) = import(b"not a zip".to_vec()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = import(zip_of(&[("README.txt", "")])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Unpacks to more than the limit from a zip of a few KiB.
+    let big = " ".repeat((64 << 20) + 1);
+    let (status, result) = import(zip_of(&[("big.toml", &big)])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+
+    // Read-only: the export works, the import doesn't.
+    let s = setup("import-files", ConfigMode::Files);
+    let zip = zip_of(&[("a.toml", "")]);
+    let (status, _) = bytes(&s.hub, "POST", "/api/v1/config/import", zip).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
