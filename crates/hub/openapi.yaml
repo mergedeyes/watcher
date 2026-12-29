@@ -463,7 +463,7 @@ paths:
 
   /names:
     get:
-      summary: All host names and the distinct service names, for suggestions
+      summary: All host and contact names and the distinct service names, for suggestions
       parameters:
         - { name: host, in: query, schema: { type: string }, description: "Only services on this host." }
         - { name: hostgroup, in: query, schema: { type: string }, description: "Only services on the hosts of this host group." }
@@ -478,6 +478,7 @@ paths:
                 properties:
                   hosts: { type: array, items: { type: string } }
                   services: { type: array, items: { type: string } }
+                  contacts: { type: array, items: { type: string } }
 
   /stream:
     get:

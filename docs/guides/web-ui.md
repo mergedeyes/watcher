@@ -102,6 +102,7 @@ Good to know:
 | Problems | Hosts that are DOWN and all services that are not OK. |
 | Host Groups, Service Groups | Status totals per group. |
 | Alerts | The alert history, filtered by host, type, state, SOFT/HARD and time range. |
+| Notifications | Every notification that was sent: to which contact, over which channel, and whether it arrived. Filter by host, contact, failed deliveries and time range. |
 | Downtimes | Schedule and end downtimes; acknowledged, muted and disabled services. |
 | Nodes | On a hub: which [nodes](nodes.md) are connected; add, join again and remove nodes (admins). |
 | Process Info | Running time and results per minute; switches for notifications and active checks. |

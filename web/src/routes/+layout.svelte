@@ -72,7 +72,8 @@
 				{ href: '/problems', label: 'Problems' },
 				{ href: '/hostgroups', label: 'Host Groups' },
 				{ href: '/servicegroups', label: 'Service Groups' },
-				{ href: '/alerts', label: 'Alerts' }
+				{ href: '/alerts', label: 'Alerts' },
+				{ href: '/notifications', label: 'Notifications' }
 			]
 		},
 		{

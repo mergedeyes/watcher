@@ -233,7 +233,10 @@
 				<AlertTable {events} empty={host.check ? 'No state changes.' : 'No host check.'} />
 			</section>
 			<section class="panel">
-				<div class="panel-title">Notifications</div>
+				<div class="panel-title">
+					Notifications
+					<a class="more" href="/notifications?host={encodeURIComponent(name)}&since=">All</a>
+				</div>
 				<NotificationTable {notifications} />
 			</section>
 		{/if}

@@ -359,26 +359,34 @@ no notification for db01/replication: acknowledged
 ## Notification log
 
 With a database, Watcher writes down every notification it sends: when,
-to which contact, over which channel, and whether it arrived. The host
-and service pages show the latest ones under **Notifications**, failed
-ones with the reason:
+to which contact, over which channel, and whether it arrived. In the web
+UI, open Current Status → **Notifications** to see them for all hosts and
+services, newest first. Failed ones show the reason.
 
-```
-Time                 Type             Status    Contact  Channel  Result
-2026-11-10 11:30:02  PROBLEM again    CRITICAL  lead     email    SENT
-2026-11-10 10:00:04  PROBLEM          CRITICAL  team     webhook  FAILED webhook: ... Connection refused
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../images/notifications-dark.png">
+    <img src="../images/notifications.png" alt="The Notifications page: a table with the time, type, host, service, status, contact, channel and result of each notification, and filters for host, contact, result and time range" width="860">
+  </picture>
+  <br>
+  <sub>The Notifications page: one message to Slack failed, everything else arrived.</sub>
+</p>
 
 `again` marks a problem sent again: a [repeat](../objects/notify.md#repeat)
 or an [escalation](../objects/notify.md#after).
+
+You can filter the list by host, contact and time range, or show only
+failed deliveries (Result: FAILED). Click a contact to see everything it
+got. The page of a host or service shows its latest notifications too;
+**All** opens the full list for it.
 
 The log also keeps repeats and escalations on time across restarts:
 Watcher reads from it who already got an open problem. Without a
 database, that is kept in memory only, and a restart starts the time
 again.
 
-Entries are kept for 90 days. To find failed deliveries, or everything a
-contact got:
+Entries are kept for 90 days. The same list from the API, for failed
+deliveries or everything a contact got:
 
 ```sh
 curl -H "Authorization: Bearer $T" '.../api/v1/notifications?failed=true&since=7d'

@@ -294,8 +294,8 @@ struct NamesQuery {
     graphs: bool,
 }
 
-/// `GET /names`: all host names and the distinct service names, for
-/// suggestions.
+/// `GET /names`: all host and contact names and the distinct service names,
+/// for suggestions.
 async fn names(AxState(hub): Shared, Query(q): Query<NamesQuery>) -> Json<serde_json::Value> {
     let config = hub.config();
     let hosts: Vec<&str> = config.hosts.iter().map(|h| h.name.as_str()).collect();
@@ -309,7 +309,8 @@ async fn names(AxState(hub): Shared, Query(q): Query<NamesQuery>) -> Json<serde_
         })
         .map(|s| s.name.as_str())
         .collect();
-    Json(json!({ "hosts": hosts, "services": services }))
+    let contacts: Vec<&str> = config.contacts.iter().map(|c| c.name.as_str()).collect();
+    Json(json!({ "hosts": hosts, "services": services, "contacts": contacts }))
 }
 
 /// `GET /services`: filtered, sorted and paged.
