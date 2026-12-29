@@ -5,6 +5,8 @@
   and always tells you why it does what it does.</b>
 </p>
 
+[![watcher](https://readme.cards/c/6JCZ_2qVCKD6.svg)](https://readme.cards)
+
 <p align="center">
   <a href="https://github.com/mergedeyes/watcher/actions/workflows/ci.yml"><img src="https://github.com/mergedeyes/watcher/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
