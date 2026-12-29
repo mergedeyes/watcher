@@ -334,13 +334,13 @@ async fn unchanged_state_is_written_later() {
                 .unwrap()
         };
         let (_ids_tx, ids_rx) = watch::channel(Arc::new(ids));
-        let (tx, rx) = mpsc::channel(4);
-        let task = tokio::spawn(ingest_with(
-            store.clone(),
-            ids_rx,
-            rx,
-            Duration::from_secs(3),
-        ));
+        let start = |flush| {
+            let (tx, rx) = mpsc::channel(4);
+            let task = tokio::spawn(ingest_with(store.clone(), ids_rx.clone(), rx, flush));
+            (tx, task)
+        };
+        // Never due while the test looks, however slow the database is.
+        let (tx, task) = start(Duration::from_secs(3600));
 
         // The first result is a state change: written with its batch.
         let first = record("web01/disk", 0, "DISK OK - a | a=1", None);
@@ -351,7 +351,7 @@ async fn unchanged_state_is_written_later() {
         })
         .await;
 
-        // No change: samples now, state when due.
+        // No change: samples now, state later.
         let same = record("web01/disk", 0, "DISK OK - b | a=2", Some(&state));
         let state = same.state.clone();
         tx.send(same).await.unwrap();
@@ -360,21 +360,24 @@ async fn unchanged_state_is_written_later() {
         })
         .await;
         assert_eq!(output().await.as_deref(), Some("DISK OK - a"));
-        eventually("the flush", || async {
-            output().await.as_deref() == Some("DISK OK - b")
-        })
-        .await;
 
-        // And at shutdown.
-        tx.send(record("web01/disk", 0, "DISK OK - c | a=3", Some(&state)))
-            .await
-            .unwrap();
+        // At shutdown.
         drop(tx);
         tokio::time::timeout(Duration::from_secs(20), task)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(output().await.as_deref(), Some("DISK OK - c"));
+        assert_eq!(output().await.as_deref(), Some("DISK OK - b"));
+
+        // Or when due.
+        let (tx, _task) = start(Duration::from_secs(1));
+        tx.send(record("web01/disk", 0, "DISK OK - c | a=3", Some(&state)))
+            .await
+            .unwrap();
+        eventually("the flush", || async {
+            output().await.as_deref() == Some("DISK OK - c")
+        })
+        .await;
     })
     .await;
 }
