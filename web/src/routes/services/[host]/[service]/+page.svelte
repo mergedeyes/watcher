@@ -210,7 +210,10 @@
 				<AlertTable {events} empty="No state changes." />
 			</section>
 			<section class="panel">
-				<div class="panel-title">Notifications</div>
+				<div class="panel-title">
+					Notifications
+					<a class="more" href="/notifications?host={encodeURIComponent(host)}&service={encodeURIComponent(name)}&since=">All</a>
+				</div>
 				<NotificationTable {notifications} />
 			</section>
 		{/if}

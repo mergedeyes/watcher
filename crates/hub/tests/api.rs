@@ -34,6 +34,9 @@ host_check = "backup"
   passive = true
   [host.service.dump]
   passive = true
+
+[contact.oncall]
+email = "oncall@example.com"
 "#;
 
 fn config() -> Arc<Config> {
@@ -550,6 +553,7 @@ async fn lists_filter_sort_and_page() {
     let names = get("/api/v1/names").await;
     assert_eq!(names["hosts"], json!(["web01", "db01"]));
     assert_eq!(names["services"], json!(["dump", "http"]));
+    assert_eq!(names["contacts"], json!(["oncall"]));
 }
 
 #[tokio::test]
