@@ -123,6 +123,17 @@ to be warned, on the host's service:
   thresholds.memory = { warn = "> 85%", crit = "> 95%" }
 ```
 
+`proxmox-backup` warns about every VM and container that no backup job
+includes. If you leave some out on purpose, name their IDs in `exclude`:
+
+```toml
+  [host.service.proxmox-backup]
+  vars.exclude = "116, 120"
+```
+
+Only the guests you list are skipped. One that you exclude from a backup
+job by accident still gives a WARNING.
+
 Then check the file with `watcher config check`. Watcher reloads changed
 files on its own; forms in the web UI check before they save.
 
