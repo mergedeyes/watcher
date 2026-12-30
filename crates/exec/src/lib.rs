@@ -39,6 +39,10 @@ pub enum CommandLine {
     Argv(Vec<String>),
     Shell(String),
     Builtin(Builtin),
+    /// A command this version can't run, with the reason: a node got it from
+    /// a newer hub. Running it fails, so the service turns UNKNOWN and says
+    /// why instead of going silent.
+    Unsupported(String),
 }
 
 /// Shell-like text for display, e.g. `check_disk -w '20%'`.
@@ -48,6 +52,7 @@ impl std::fmt::Display for CommandLine {
             CommandLine::Argv(argv) => f.write_str(&shell_words::join(argv)),
             CommandLine::Shell(script) => write!(f, "/bin/sh -c {}", shell_words::quote(script)),
             CommandLine::Builtin(b) => b.fmt(f),
+            CommandLine::Unsupported(why) => write!(f, "({why})"),
         }
     }
 }
@@ -79,6 +84,7 @@ impl CommandLine {
             CommandLine::Argv(argv) => argv.first().map_or("", String::as_str),
             CommandLine::Shell(_) => "/bin/sh",
             CommandLine::Builtin(b) => b.program(),
+            CommandLine::Unsupported(_) => "",
         }
     }
 
@@ -95,7 +101,7 @@ impl CommandLine {
                 cmd.arg("-c").arg(script);
                 Some(cmd)
             }
-            CommandLine::Builtin(_) => None,
+            CommandLine::Builtin(_) | CommandLine::Unsupported(_) => None,
         }
     }
 }
@@ -171,6 +177,9 @@ pub async fn run_with(
             stdout_truncated: false,
             stderr_truncated: false,
         };
+    }
+    if let CommandLine::Unsupported(why) = command {
+        return failed(why.clone());
     }
     let Some(mut cmd) = command.to_command() else {
         return failed("empty command".into());

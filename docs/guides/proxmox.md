@@ -171,6 +171,11 @@ proxmox = { host = "pve1", vmid = 100 }
   says whether it is UP, since there is nothing to ping.
 - You can edit these hosts like any other, for example add services or
   host groups. Discovery only keeps `address` and `proxmox` up to date.
+- If the Proxmox VE host has a [`node`](nodes.md), that node asks the API,
+  and accepted guests get the same `node`. Hosts accepted before get it on
+  the next run, unless they name one. To check a guest from the hub, set
+  `node = "local"` on it. If you move the Proxmox VE host to another node,
+  change its guests too.
 - A guest deleted in Proxmox VE is removed from the file on the next run.
   A stopped guest stays, and its `proxmox-guest` check is CRITICAL.
 

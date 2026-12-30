@@ -10,6 +10,7 @@ use crate::Hub;
 use crate::api::ApiError;
 use crate::auth::CurrentUser;
 use crate::config::{admin, apply_changes, blocking, edit_error, files, lease_ids, writable};
+use crate::node_config::proxmox_api;
 use axum::extract::{Extension, Json, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -99,6 +100,8 @@ async fn run_one(hub: &Hub, d: &Discovery) {
         s.requested = false;
     });
     let result = discover(hub, d).await;
+    // Without its node, it is due again as soon as the node is back.
+    let away = result.is_err() && node(hub, d).is_some_and(|n| !hub.nodes.is_connected(n));
     let before = hub.discovery.get(&d.name).error;
     match &result {
         Err(e) if before.as_ref() != Some(e) => warn!("discovery {}: {e}", d.name),
@@ -107,29 +110,57 @@ async fn run_one(hub: &Hub, d: &Discovery) {
     }
     hub.discovery.update(&d.name, |s| {
         s.running = false;
-        s.last = Some(SystemTime::now());
-        s.last_at = Some(Instant::now());
+        if !away {
+            s.last = Some(SystemTime::now());
+            s.last_at = Some(Instant::now());
+        }
         s.error = result.err();
     });
+}
+
+/// The node that asks the API, if the hub doesn't itself. Without the role
+/// `hub`, there are no nodes to ask.
+fn node<'a>(hub: &Hub, d: &'a Discovery) -> Option<&'a str> {
+    hub.link.get()?;
+    d.node.as_deref()
 }
 
 /// Asks the API, records the guests, and updates the hosts accepted
 /// before.
 async fn discover(hub: &Hub, d: &Discovery) -> Result<(), String> {
     let store = hub.store.as_ref().ok_or("discovery needs the database")?;
-    let access = hub.ssh.get().ok_or("secrets are not set up")?;
-    let guests = d.connection.guests(&access.pool, WAIT).await?;
-    let found: Vec<FoundGuest> = guests
-        .iter()
-        .map(|g| FoundGuest {
-            vmid: g.vmid,
-            kind: g.kind.clone(),
-            name: g.name.clone(),
-            node: g.node.clone(),
-            running: g.running,
-            address: g.address.clone(),
-        })
-        .collect();
+    let found: Vec<FoundGuest> = match node(hub, d) {
+        Some(node) => {
+            let config = hub.config();
+            let host = config.host_named(&d.name).map(|(_, h)| h);
+            let (address, proxmox) = host
+                .and_then(|h| proxmox_api(&config, h))
+                .ok_or("the host is no longer configured")?;
+            let guests = hub.nodes.find_guests(node, address, proxmox).await?;
+            let found = guests.into_iter().map(|g| FoundGuest {
+                vmid: g.vmid,
+                kind: g.kind,
+                name: g.name,
+                node: g.node,
+                running: g.running,
+                address: g.address,
+            });
+            found.collect()
+        }
+        None => {
+            let access = hub.ssh.get().ok_or("secrets are not set up")?;
+            let guests = d.connection.guests(&access.pool, WAIT).await?;
+            let found = guests.into_iter().map(|g| FoundGuest {
+                vmid: g.vmid,
+                kind: g.kind,
+                name: g.name,
+                node: g.node,
+                running: g.running,
+                address: g.address,
+            });
+            found.collect()
+        }
+    };
     store
         .sync_discovered(&d.name, &found)
         .await
@@ -247,6 +278,10 @@ fn host_fields(d: &Discovery, name: &str, g: &DiscoveredGuest) -> Table {
     if let Some(a) = &g.address {
         t.insert("address".into(), Value::String(a.clone()));
     }
+    // The guest is where its Proxmox VE host is.
+    if let Some(node) = &d.node {
+        t.insert("node".into(), Value::String(node.clone()));
+    }
     let mut proxmox = Table::new();
     proxmox.insert("host".into(), Value::String(d.name.clone()));
     proxmox.insert("vmid".into(), Value::Integer(i64::from(g.vmid)));
@@ -264,7 +299,8 @@ fn host_fields(d: &Discovery, name: &str, g: &DiscoveredGuest) -> Table {
 }
 
 /// An accepted host with what discovery knows brought up to date: the
-/// address (kept while the guest is stopped) and `proxmox`. Everything
+/// address (kept while the guest is stopped), `proxmox`, and the node if the
+/// host names none (its Proxmox VE host may have moved to one). Everything
 /// else, e.g. services added in the file, stays as written.
 fn updated(fields: &Table, d: &Discovery, g: &DiscoveredGuest) -> Table {
     let mut t = fields.clone();
@@ -274,6 +310,11 @@ fn updated(fields: &Table, d: &Discovery, g: &DiscoveredGuest) -> Table {
         if had.is_none() && t.get("host_check").and_then(Value::as_str) == Some(GUEST_CHECK) {
             t.remove("host_check");
         }
+    }
+    if let Some(node) = &d.node
+        && !t.contains_key("node")
+    {
+        t.insert("node".into(), Value::String(node.clone()));
     }
     let mut proxmox = Table::new();
     proxmox.insert("host".into(), Value::String(d.name.clone()));
@@ -304,6 +345,8 @@ pub(crate) struct DiscoveryView {
     name: String,
     /// The API it asks.
     url: String,
+    /// The node that asks; none: the hub.
+    node: Option<String>,
     /// Seconds.
     interval: u64,
     /// Where accepted hosts go, relative to the object directory.
@@ -346,6 +389,7 @@ pub(crate) async fn list(
         out.push(DiscoveryView {
             name: d.name.clone(),
             url: d.connection.url.clone(),
+            node: node(&hub, d).map(String::from),
             interval: d.interval.as_secs(),
             file: d.file(),
             last_run: state
@@ -533,5 +577,44 @@ mod tests {
         assert_eq!(host_name("jellyfin"), "jellyfin");
         assert_eq!(host_name("web 01 (old)"), "web-01--old");
         assert_eq!(host_name("ü"), "");
+    }
+
+    #[test]
+    fn guests_are_on_the_node_of_their_proxmox_host() {
+        let connection =
+            watcher_exec::builtin::proxmox::Connection::new("192.0.2.10", 8006, "pve", None, true);
+        let on = |node: Option<&str>| Discovery {
+            name: "pve1".into(),
+            connection: connection.clone().unwrap(),
+            node: node.map(String::from),
+            interval: Discovery::DEFAULT_INTERVAL,
+            origin: Default::default(),
+        };
+        let guest = DiscoveredGuest {
+            discovery: "pve1".into(),
+            vmid: 100,
+            kind: "lxc".into(),
+            name: "web".into(),
+            node: "pve".into(),
+            running: true,
+            address: Some("192.0.2.71".into()),
+            ignored: false,
+            first_seen: SystemTime::now(),
+            last_seen: SystemTime::now(),
+        };
+        let node = |t: &Table| t.get("node").and_then(Value::as_str).map(String::from);
+
+        let here = host_fields(&on(None), "web", &guest);
+        assert_eq!(node(&here), None);
+        assert_eq!(updated(&here, &on(None), &guest), here);
+        let there = host_fields(&on(Some("site-a")), "web", &guest);
+        assert_eq!(node(&there).as_deref(), Some("site-a"));
+
+        // The Proxmox VE host moved to a node: so do its guests, unless they
+        // say where they are checked.
+        assert_eq!(updated(&here, &on(Some("site-a")), &guest), there);
+        let mut own = here;
+        own.insert("node".into(), Value::String("local".into()));
+        assert_eq!(updated(&own, &on(Some("site-a")), &guest), own);
     }
 }

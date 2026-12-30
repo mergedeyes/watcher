@@ -265,7 +265,8 @@ key from your account at the CA. Set them as `eab_kid` and
 ## Upgrades
 
 Replace the binary and restart. Database migrations run on start. Run
-`watcher db reader <name>` again for each read-only database login.
+`watcher db reader <name>` again for each read-only database login. Give a
+hub and its [nodes](guides/nodes.md) the same version.
 
 ## Development
 

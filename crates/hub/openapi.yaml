@@ -137,7 +137,9 @@ paths:
   /services/{host}/{service}/result:
     post:
       summary: Submit a passive result
-      description: Give `exit_code` (Nagios semantics) or `state`. `output` is parsed like plugin stdout.
+      description: >
+        Give `exit_code` (Nagios semantics) or `state`. `output` is parsed
+        like plugin stdout. Refused (400) for services that a node checks.
       parameters: [{ $ref: "#/components/parameters/host" }, { $ref: "#/components/parameters/service" }]
       requestBody:
         required: true
@@ -161,6 +163,7 @@ paths:
   /services/{host}/{service}/run:
     post:
       summary: Run the service's command once and return the result, without recording it
+      description: Runs on the host's node, if it has one; 503 if that node is not connected.
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
         - { name: service, in: path, required: true, schema: { type: string } }
@@ -168,6 +171,7 @@ paths:
         "200": { description: The result, content: { application/json: { schema: { $ref: "#/components/schemas/RunResult" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 
   /run-check:
     post:
@@ -374,7 +378,7 @@ paths:
                   checks: { type: boolean, description: Active checks }
                   hosts: { type: integer }
                   services: { type: integer }
-                  scheduler: { type: object, properties: { jobs: { type: integer }, running: { type: integer }, paused: { type: integer }, passive: { type: integer } } }
+                  scheduler: { type: object, properties: { jobs: { type: integer }, running: { type: integer }, paused: { type: integer }, passive: { type: integer }, on_nodes: { type: integer, description: "Checks that nodes run; the other numbers are the hub's own" } } }
                   results: { type: object, description: Check results, properties: { last_1m: { type: integer }, last_5m: { type: integer }, last_15m: { type: integer } } }
                   acknowledged: { type: integer }
                   muted: { type: integer }
@@ -397,7 +401,7 @@ paths:
 
   /scheduler:
     get:
-      summary: Scheduling queue, soonest first
+      summary: Scheduling queue, soonest first; without checks that nodes run
       parameters:
         - { name: limit, in: query, schema: { type: integer, default: 500 } }
       responses:
@@ -495,7 +499,7 @@ paths:
         the rows a page shows. Lists showing a page fetch it again when the
         summary's `generation` changes.
       parameters:
-        - { name: watch, in: query, description: Only results set with PUT /stream/{id}, schema: { type: boolean } }
+        - { name: watch, in: query, description: "Only results set with PUT /stream/{id}", schema: { type: boolean } }
       responses:
         "200":
           description: Event stream
@@ -824,7 +828,7 @@ paths:
         Stored sealed with `secret.key` in the data directory (created on
         first use). `generate` makes an ed25519 key: put `public_key` into
         the target's `authorized_keys`. `token` stores an API token, e.g.
-        for `builtin = "proxmox"`.
+        for Proxmox VE. Nodes get the secrets their checks use.
       requestBody:
         required: true
         content:
@@ -833,7 +837,7 @@ paths:
               type: object
               required: [name, kind]
               properties:
-                name: { type: string, description: "As in ssh = { secret = ... } or vars.secret" }
+                name: { type: string, description: "As in ssh = { secret = ... } or proxmox = { secret = ... }" }
                 kind: { type: string, enum: [generate, key, password, token] }
                 private_key: { type: string, description: "kind key: ed25519 or ECDSA; OpenSSH, PEM or PuTTY" }
                 passphrase: { type: string, description: "kind key, if encrypted" }
@@ -880,8 +884,8 @@ paths:
       summary: Add guests as hosts (admins)
       description: >
         Writes each guest as a `[[host]]` to `discovered/<name>.toml`, with
-        `proxmox = { host, vmid }` and the service `proxmox-guest`, and
-        reloads, like `POST config/apply`. The host is named after the
+        `proxmox = { host, vmid }`, the `node` of its Proxmox VE host and
+        the service `proxmox-guest`, and reloads, like `POST config/apply`. The host is named after the
         guest, or `<name>-<vmid>` if that name is taken.
       parameters: [{ $ref: "#/components/parameters/lease" }]
       requestBody: { $ref: "#/components/requestBodies/Guests" }
@@ -933,6 +937,7 @@ paths:
 
   /ssh/hostkeys/{address}/{port}:
     parameters:
+      - { $ref: "#/components/parameters/hostKeyNode" }
       - { name: address, in: path, required: true, schema: { type: string } }
       - { name: port, in: path, required: true, schema: { type: integer } }
     delete:
@@ -943,6 +948,7 @@ paths:
 
   /ssh/hostkeys/{address}/{port}/accept:
     parameters:
+      - { $ref: "#/components/parameters/hostKeyNode" }
       - { name: address, in: path, required: true, schema: { type: string } }
       - { name: port, in: path, required: true, schema: { type: integer } }
     post:
@@ -1024,13 +1030,13 @@ paths:
         nothing is written then).
       parameters:
         - { name: path, in: query, description: "New objects: file, e.g. hosts/web.toml", schema: { type: string } }
+        - { $ref: "#/components/parameters/lease" }
       requestBody:
         required: true
         content:
           application/json:
             schema: { type: object }
             example: { address: 10.0.0.7, groups: [linux], services: [http] }
-        - { $ref: "#/components/parameters/lease" }
       responses:
         "200": { description: Applied; changes and warnings }
         "422": { description: Invalid; diagnostics }
@@ -1340,6 +1346,7 @@ components:
     token: { type: http, scheme: bearer, description: "API token, wt_..." }
 
   parameters:
+    hostKeyNode: { name: node, in: query, description: "The node that connects to the host; without it, the hub", schema: { type: string } }
     host: { name: host, in: path, required: true, schema: { type: string } }
     service: { name: service, in: path, required: true, schema: { type: string } }
     offset: { name: offset, in: query, description: Rows to skip, schema: { type: integer, default: 0 } }
@@ -1420,6 +1427,7 @@ components:
       properties:
         name: { type: string, description: The Proxmox VE host }
         url: { type: string, description: The API it asks, example: "https://192.0.2.10:8006" }
+        node: { type: [string, "null"], description: "The node that asks; null: the hub" }
         interval: { type: integer, description: Seconds }
         file: { type: string, description: "Where accepted hosts go, relative to conf_dir", example: discovered/pve1.toml }
         last_run: { oneOf: [{ $ref: "#/components/schemas/Time" }, { type: "null" }] }
@@ -1672,6 +1680,7 @@ components:
     HostKey:
       type: object
       properties:
+        node: { type: [string, "null"], description: "The node that connects to the host; null: the hub" }
         address: { type: string }
         port: { type: integer }
         key: { type: string }

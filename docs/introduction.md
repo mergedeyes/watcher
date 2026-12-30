@@ -23,7 +23,7 @@ script that prints a result work as checks.
 | [time period](objects/timeperiod.md) | When notify rules apply, for example business hours. |
 | [sink](objects/sink.md) | A second database that receives a copy of all results. |
 | [hub](guides/nodes.md) | A Watcher that nodes at other sites connect to (`role = "hub"`). |
-| [node](guides/nodes.md) | A Watcher at another site, for example a customer's network, that connects to a hub. |
+| [node](guides/nodes.md) | A Watcher at another site, for example a customer's network. It runs the checks there and sends the results to a hub. |
 
 ## States
 
@@ -70,17 +70,20 @@ Single server:
   tokens, HTTPS (also with certificates from Let's Encrypt or another
   ACME CA); the full API, everything the web UI does.
 
-Nodes, first part:
+Several sites:
 
-- **Hub and nodes:** nodes join a hub with a one-time token and stay
-  connected over mutual TLS, dialing out from their site; the Nodes page
-  shows which are connected. Nodes don't run checks yet.
+- **Hub and nodes:** nodes join a hub with a one-time token and connect to
+  it over mutual TLS, dialing out from their site. They run the checks of
+  their hosts, also over SSH, for Proxmox VE and its discovery, with
+  everything configured on the hub.
+- **Outages of the connection:** nodes keep checking, keep the results on
+  disk and send them when the hub is back.
 
 *Not yet:*
 
 | Feature | Phase |
 |---|---|
-| Checks on nodes, results kept while the link is down, UNREACHABLE state | 2 |
+| UNREACHABLE state and alerts when a node or its connection is down | 2 |
 | Data repair in graphs, rollups, retention | 3 |
 | IBM i, AIX, HMC, MQ checks | 3b |
 | Tenants, roles and permissions | 4 |

@@ -4722,7 +4722,9 @@ dependencies = [
  "axum",
  "http-body-util",
  "hyper-util",
+ "prost",
  "rcgen",
+ "russh",
  "rustls",
  "rustls-pki-types",
  "serde_json",
@@ -4734,6 +4736,8 @@ dependencies = [
  "tower",
  "tracing",
  "watcher-config",
+ "watcher-core",
+ "watcher-exec",
  "watcher-hub",
  "watcher-proto",
  "watcher-store",
@@ -4770,6 +4774,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "watcher-core",
 ]
 
 [[package]]

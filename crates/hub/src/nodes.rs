@@ -5,6 +5,7 @@ use crate::Hub;
 use crate::api::ApiError;
 use crate::auth::{CurrentUser, admin_user};
 use crate::ca::Ca;
+use crate::node_results::ResultSinks;
 use crate::view::time;
 use axum::extract::{Extension, Json, Path, State};
 use axum::http::StatusCode;
@@ -13,8 +14,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::sync::oneshot;
-use watcher_proto::JoinToken;
+use tokio::sync::{mpsc, oneshot};
+use tonic::Status;
+use watcher_proto::{
+    CheckRun, FindGuests, Guest, Guests, HubMessage, Job, JoinToken, Proxmox, RunCheck, RunNow,
+    hub_message,
+};
 use watcher_store::Store;
 
 type Shared = State<Arc<Hub>>;
@@ -29,6 +34,7 @@ pub struct NodeLink {
     pub ca: Arc<Ca>,
     /// `https://host:port`, for the join command.
     pub url: String,
+    pub results: ResultSinks,
 }
 
 /// An open session of a node.
@@ -38,7 +44,45 @@ struct Session {
     since: SystemTime,
     /// Ends the session, with the reason for the node.
     close: oneshot::Sender<&'static str>,
+    line: Line,
 }
+
+/// What reaches a node over its session.
+#[derive(Clone)]
+pub(crate) struct Line {
+    tx: mpsc::Sender<Result<HubMessage, Status>>,
+    /// Who waits for an answer, by its id.
+    asked: Arc<Mutex<HashMap<u64, oneshot::Sender<Answer>>>>,
+}
+
+/// What a node answers.
+pub(crate) enum Answer {
+    Run(CheckRun),
+    Guests(Guests),
+}
+
+impl Line {
+    pub(crate) fn new(tx: mpsc::Sender<Result<HubMessage, Status>>) -> Self {
+        Line {
+            tx,
+            asked: Arc::default(),
+        }
+    }
+
+    /// Hands an answer to whoever waits for it.
+    pub(crate) fn answered(&self, id: u64, answer: Answer) {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiting) = asked.remove(&id) {
+            let _ = waiting.send(answer);
+        }
+    }
+}
+
+/// How long a node may take to answer beyond the timeout of the check.
+const ANSWER: Duration = Duration::from_secs(15);
+/// How long a node may take to list the guests of a cluster: it asks for the
+/// address of each running one.
+const FIND_GUESTS: Duration = Duration::from_secs(300);
 
 /// The nodes connected right now.
 #[derive(Default)]
@@ -54,7 +98,12 @@ impl Registry {
 
     /// Registers a new session of node `name`, closing an older one. The
     /// receiver gets a reason when the hub ends the session.
-    pub(crate) fn open(&self, name: &str, cert_fp: &str) -> (u64, oneshot::Receiver<&'static str>) {
+    pub(crate) fn open(
+        &self,
+        name: &str,
+        cert_fp: &str,
+        line: Line,
+    ) -> (u64, oneshot::Receiver<&'static str>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (close, closed) = oneshot::channel();
         let session = Session {
@@ -62,6 +111,7 @@ impl Registry {
             cert_fp: cert_fp.to_string(),
             since: SystemTime::now(),
             close,
+            line,
         };
         if let Some(old) = self.lock().insert(name.to_string(), session) {
             let _ = old
@@ -102,6 +152,96 @@ impl Registry {
             }
         }
         revoked
+    }
+
+    fn line(&self, name: &str) -> Result<Line, String> {
+        let sessions = self.lock();
+        let session = sessions.get(name);
+        session
+            .map(|s| s.line.clone())
+            .ok_or_else(|| format!("node {name} is not connected"))
+    }
+
+    /// Has node `name` run these services now.
+    pub(crate) async fn run_now(&self, name: &str, services: Vec<String>) -> Result<(), String> {
+        let message = hub_message::Kind::RunNow(RunNow { services });
+        let message = HubMessage {
+            kind: Some(message),
+        };
+        let sent = self.line(name)?.tx.send(Ok(message)).await;
+        sent.map_err(|_| format!("node {name} is not connected"))
+    }
+
+    /// Has node `name` run `job` once, for its output.
+    pub(crate) async fn run_check(&self, name: &str, job: Job) -> Result<CheckRun, String> {
+        let limit = Duration::from_millis(job.timeout_ms).saturating_add(ANSWER);
+        let ask = |id| hub_message::Kind::RunCheck(RunCheck { id, job: Some(job) });
+        match self.ask(name, limit, ask).await? {
+            Answer::Run(run) => Ok(run),
+            Answer::Guests(_) => Err(format!("node {name} answered something else")),
+        }
+    }
+
+    /// Has node `name` ask the Proxmox VE API at `address` for its guests.
+    pub(crate) async fn find_guests(
+        &self,
+        name: &str,
+        address: String,
+        proxmox: Proxmox,
+    ) -> Result<Vec<Guest>, String> {
+        let ask = |id| {
+            hub_message::Kind::FindGuests(FindGuests {
+                id,
+                address,
+                proxmox: Some(proxmox),
+            })
+        };
+        match self.ask(name, FIND_GUESTS, ask).await? {
+            Answer::Guests(found) if found.problem.is_empty() => Ok(found.guests),
+            Answer::Guests(found) => Err(found.problem),
+            Answer::Run(_) => Err(format!("node {name} answered something else")),
+        }
+    }
+
+    /// Sends node `name` the message that `ask` makes with an id, and waits
+    /// for the answer with the same id.
+    async fn ask(
+        &self,
+        name: &str,
+        limit: Duration,
+        ask: impl FnOnce(u64) -> hub_message::Kind,
+    ) -> Result<Answer, String> {
+        let (reply, answer) = oneshot::channel();
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let message = HubMessage {
+            kind: Some(ask(id)),
+        };
+        let line = self.line(name)?;
+        {
+            let mut asked = line.asked.lock().unwrap_or_else(|e| e.into_inner());
+            // Also forgets those that gave up waiting.
+            asked.retain(|_, waiting| !waiting.is_closed());
+            asked.insert(id, reply);
+        }
+        let answered = async move {
+            let sent = line.tx.send(Ok(message)).await;
+            // Not held while waiting, so that the end of the session ends
+            // the wait.
+            drop(line);
+            match sent {
+                Ok(()) => answer.await.ok(),
+                Err(_) => None,
+            }
+        };
+        match tokio::time::timeout(limit, answered).await {
+            Ok(Some(answer)) => Ok(answer),
+            Ok(None) => Err(format!("node {name} disconnected")),
+            Err(_) => Err(format!("node {name} did not answer")),
+        }
+    }
+
+    pub(crate) fn is_connected(&self, name: &str) -> bool {
+        self.lock().contains_key(name)
     }
 
     /// Connected nodes and since when.
@@ -323,11 +463,50 @@ mod tests {
         }
     }
 
+    fn line() -> Line {
+        Line::new(mpsc::channel(4).0)
+    }
+
+    #[tokio::test]
+    async fn check_runs_find_who_asked() {
+        let registry = Arc::new(Registry::default());
+        let job = Job::default;
+        let gone = registry.run_check("a", job()).await;
+        assert_eq!(gone, Err("node a is not connected".into()));
+
+        let (tx, mut to_node) = mpsc::channel(4);
+        let line = Line::new(tx);
+        let (id, _closed) = registry.open("a", "fp", line.clone());
+        let ask = || {
+            let registry = registry.clone();
+            tokio::spawn(async move { registry.run_check("a", job()).await })
+        };
+        let first = ask();
+        let Some(hub_message::Kind::RunCheck(run)) = to_node.recv().await.unwrap().unwrap().kind
+        else {
+            panic!("expected a check run");
+        };
+        let answer = CheckRun {
+            id: run.id,
+            stdout: "OK".into(),
+            ..Default::default()
+        };
+        line.answered(run.id, Answer::Run(answer.clone()));
+        assert_eq!(first.await.unwrap(), Ok(answer));
+
+        // The node goes before it answers.
+        let second = ask();
+        to_node.recv().await.unwrap().unwrap();
+        registry.ended("a", id);
+        drop(line);
+        assert_eq!(second.await.unwrap(), Err("node a disconnected".into()));
+    }
+
     #[test]
     fn a_new_session_replaces_the_old_one() {
         let registry = Registry::default();
-        let (first, mut closed) = registry.open("a", "fp1");
-        let (second, _) = registry.open("a", "fp1");
+        let (first, mut closed) = registry.open("a", "fp1", line());
+        let (second, _) = registry.open("a", "fp1", line());
         assert!(closed.try_recv().is_ok());
         // The first session ending doesn't drop the second.
         registry.ended("a", first);
@@ -339,8 +518,8 @@ mod tests {
     #[test]
     fn revoked_sessions_close() {
         let registry = Registry::default();
-        let (_, mut a) = registry.open("a", "fp-a");
-        let (_, mut b) = registry.open("b", "fp-b");
+        let (_, mut a) = registry.open("a", "fp-a", line());
+        let (_, mut b) = registry.open("b", "fp-b", line());
         let valid = HashMap::from([("a".to_string(), "fp-a".to_string())]);
         assert_eq!(registry.close_revoked(&valid), ["b"]);
         assert!(a.try_recv().is_err());

@@ -17,7 +17,9 @@ use watcher_config::{
 use watcher_core::StateType;
 use watcher_exec::scheduler::{Control, Event, schedule};
 use watcher_exec::ssh::Pool;
-use watcher_hub::{AuthSettings, ConfigFiles, Hub, StoreVault, jobs, specs};
+use watcher_hub::{
+    AuthSettings, ConfigFiles, Hub, NodeResults, ResultSinks, StoreVault, jobs, specs,
+};
 use watcher_notify::{
     DowntimeChange, Message, Notifier, OpenProblem, Repeats, Sent, setup_warnings,
 };
@@ -87,14 +89,15 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
         args.listen = None;
     }
     let (bootstrap, conf_dir) = config_cmd::locate(args.path.as_deref())?;
-    // A node only keeps the link to its hub.
+    // A node runs what its hub sends; it has no object files.
     if let Some(b) = bootstrap.as_ref().filter(|b| b.role == InstanceRole::Node) {
-        return crate::node_cmd::run_node(b).await;
+        return crate::node_cmd::run_node(b, args.max_concurrent, args.all).await;
     }
     let node_link = match bootstrap.as_ref().filter(|b| b.role == InstanceRole::Hub) {
         Some(b) => Some(crate::node_cmd::link_plan(b)?),
         None => None,
     };
+    let nodes = node_link.is_some();
     let check_dirs = config_cmd::check_dirs(bootstrap.as_ref(), &conf_dir);
     let Some(config) = load(&conf_dir, &check_dirs) else {
         bail!("configuration has errors");
@@ -153,6 +156,7 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
     for warning in setup_warnings(&config, &notifier) {
         warn!("{warning}");
     }
+    warn_without_hub(&config, nodes);
     let (config_tx, config_rx) = watch::channel(config.clone());
     let (notify_tx, notify_rx) = mpsc::channel(1000);
 
@@ -224,7 +228,7 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
     let (control, control_rx) = mpsc::channel(64);
     let (events_tx, mut events) = mpsc::channel(256);
     let scheduler = tokio::spawn(schedule(
-        jobs(&config, &check_dirs),
+        jobs(&config, &check_dirs, nodes),
         initial,
         args.max_concurrent,
         ssh.clone(),
@@ -270,8 +274,15 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
             }
         },
     };
+    let (live_tx, mut node_results) = mpsc::channel(64);
     let link = match node_link {
-        Some(plan) => Some(crate::node_cmd::start_link(&hub, plan, storage.is_some())?),
+        Some(plan) => {
+            let results = storage.as_ref().map(|s| ResultSinks {
+                live: live_tx,
+                ids: s.ids.subscribe(),
+            });
+            Some(crate::node_cmd::start_link(&hub, plan, results)?)
+        }
         None => None,
     };
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -300,7 +311,9 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
         config_tx: &config_tx,
         hub: &hub,
         check_dirs: &check_dirs,
+        nodes,
         host_checks: host_checks(&config),
+        late: HashMap::new(),
     };
     // Downtimes starting and ending (windows are per minute).
     let mut downtimes = tokio::time::interval(Duration::from_secs(15));
@@ -313,6 +326,7 @@ pub async fn run(mut args: Args) -> Result<ExitCode> {
     loop {
         tokio::select! {
             Some(event) = events.recv() => running.record(event, args.all),
+            Some(results) = node_results.recv() => running.record_node(results, args.all),
             _ = downtimes.tick() => running.downtimes().await,
             _ = repeats.tick() => running.repeats(),
             _ = leases.tick() => hub.sweep_leases(),
@@ -414,14 +428,70 @@ struct Running<'a> {
     config_tx: &'a watch::Sender<Arc<Config>>,
     hub: &'a Hub,
     check_dirs: &'a CheckDirs,
+    /// Hosts that name a node are checked there (`role = "hub"`).
+    nodes: bool,
     /// Ids of the services that give their host UP/DOWN.
     host_checks: HashSet<String>,
+    /// By node and service: what to notify once all results a node had
+    /// buffered are there.
+    late: HashMap<String, HashMap<String, Event>>,
 }
 
 impl Running<'_> {
     fn record(&mut self, event: Event, all: bool) {
         print_event(&event, all);
         self.hub.record(&event);
+        self.notify(&event);
+        let record = Record {
+            host_check: self.host_checks.contains(&event.id),
+            service: event.id,
+            result: event.result,
+            state: event.state,
+            change: event.change,
+            duration: event.duration,
+            flap: event.flap,
+        };
+        self.sinks.record(&record);
+        if let Some(storage) = &mut self.storage {
+            storage.record(record);
+        }
+    }
+
+    /// Records results of a node, which the node link stores itself. After
+    /// an outage of the link, many arrive at once: they notify the state
+    /// they lead to, not each change on the way.
+    fn record_node(&mut self, results: NodeResults, all: bool) {
+        let late = self.late.entry(results.node).or_default();
+        for record in results.records {
+            self.sinks.record(&record);
+            let event = Event {
+                id: record.service,
+                result: record.result,
+                duration: record.duration,
+                state: record.state,
+                change: record.change,
+                flap: record.flap,
+            };
+            print_event(&event, all);
+            self.hub.record(&event);
+            let event = match late.remove(&event.id) {
+                Some(earlier) => earlier.merge(event),
+                None => event,
+            };
+            late.insert(event.id.clone(), event);
+        }
+        if results.more {
+            return;
+        }
+        let mut events: Vec<Event> = std::mem::take(late).into_values().collect();
+        events.sort_by_key(|e| e.state.last_check);
+        for event in &events {
+            self.notify(event);
+        }
+    }
+
+    /// Hands a confirmed change or flapping to the notifier.
+    fn notify(&self, event: &Event) {
         if event.change.is_some_and(|c| c.hard) || event.flap.is_some() {
             if let Some(why) = self.hub.suppressed(&event.id, event.state.state) {
                 info!("no notification for {}: {why}", event.id);
@@ -435,19 +505,6 @@ impl Running<'_> {
                     event.id
                 );
             }
-        }
-        let record = Record {
-            host_check: self.host_checks.contains(&event.id),
-            service: event.id,
-            result: event.result,
-            state: event.state,
-            change: event.change,
-            duration: event.duration,
-            flap: event.flap,
-        };
-        self.sinks.record(&record);
-        if let Some(storage) = &mut self.storage {
-            storage.record(record);
         }
     }
 
@@ -517,9 +574,15 @@ impl Running<'_> {
             return Err(format!("cannot update the database: {err:#}"));
         }
         info!("reloaded: {} services", config.services.len());
+        // Hosts that come back from a node go on from their state there.
+        let states = match self.nodes {
+            true => self.hub.node_states(|_| true),
+            false => HashMap::new(),
+        };
+        let jobs = jobs(&config, self.check_dirs, self.nodes);
         if self
             .control
-            .send(Control::Reload(jobs(&config, self.check_dirs)))
+            .send(Control::Reload { jobs, states })
             .await
             .is_err()
         {
@@ -528,6 +591,7 @@ impl Running<'_> {
         for warning in setup_warnings(&config, self.notifier) {
             warn!("{warning}");
         }
+        warn_without_hub(&config, self.nodes);
         self.host_checks = host_checks(&config);
         let config = Arc::new(config);
         if let Err(err) = self.sinks.reload(&config).await {
@@ -536,6 +600,18 @@ impl Running<'_> {
         self.config_tx.send_replace(config.clone());
         self.hub.set_config(config);
         Ok(())
+    }
+}
+
+/// Without `role = "hub"` no node can connect, so hosts that name one are
+/// checked from here, which may give other results than from their site.
+fn warn_without_hub(config: &Config, nodes: bool) {
+    let hosts = config.hosts.iter().filter(|h| h.node.is_some()).count();
+    if !nodes && hosts > 0 {
+        warn!(
+            "{hosts} hosts name a node, but this is not a hub (role = \"hub\" in watcher.toml): \
+             their checks run here"
+        );
     }
 }
 
@@ -706,7 +782,7 @@ fn load(conf_dir: &Path, check_dirs: &CheckDirs) -> Option<Config> {
     config
 }
 
-fn print_event(event: &Event, all: bool) {
+pub(crate) fn print_event(event: &Event, all: bool) {
     let s = &event.state;
     if let Some(started) = event.flap {
         let what = if started { "started" } else { "stopped" };

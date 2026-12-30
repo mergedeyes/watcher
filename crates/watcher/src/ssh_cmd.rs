@@ -64,9 +64,19 @@ pub enum HostKeyCommand {
     /// Pinned host keys, and changed keys waiting for acceptance.
     List,
     /// Pin the changed key a host presented: ADDRESS or ADDRESS:PORT.
-    Accept { host: String },
+    Accept {
+        host: String,
+        /// The node that checks the host.
+        #[arg(long)]
+        node: Option<String>,
+    },
     /// Forget a host's key; the next one it presents is pinned.
-    Forget { host: String },
+    Forget {
+        host: String,
+        /// The node that checks the host.
+        #[arg(long)]
+        node: Option<String>,
+    },
 }
 
 pub async fn secret(command: SecretCommand, db: DbArgs) -> Result<ExitCode> {
@@ -211,10 +221,11 @@ pub async fn host_key(command: HostKeyCommand, db: DbArgs) -> Result<ExitCode> {
             }
             for k in keys {
                 println!(
-                    "{:<32} {}  pinned {}",
+                    "{:<32} {}  pinned {}{}",
                     host_port(&k.address, k.port),
                     ssh::fingerprint(&k.key).unwrap_or_default(),
-                    watcher_core::time::rfc3339_seconds(k.pinned)
+                    watcher_core::time::rfc3339_seconds(k.pinned),
+                    k.node.map(|n| format!("  node {n}")).unwrap_or_default()
                 );
                 if let (Some(offered), Some(at)) = (&k.offered, k.offered_at) {
                     println!(
@@ -226,9 +237,12 @@ pub async fn host_key(command: HostKeyCommand, db: DbArgs) -> Result<ExitCode> {
                 }
             }
         }
-        HostKeyCommand::Accept { host } => {
+        HostKeyCommand::Accept { host, node } => {
             let (address, port) = parse_host(&host)?;
-            match store.accept_host_key(&address, port).await? {
+            match store
+                .accept_host_key(node.as_deref(), &address, port)
+                .await?
+            {
                 Some(k) => println!(
                     "pinned {} for {host}",
                     ssh::fingerprint(&k.key).unwrap_or_default()
@@ -236,9 +250,12 @@ pub async fn host_key(command: HostKeyCommand, db: DbArgs) -> Result<ExitCode> {
                 None => bail!("{host} presented no new key"),
             }
         }
-        HostKeyCommand::Forget { host } => {
+        HostKeyCommand::Forget { host, node } => {
             let (address, port) = parse_host(&host)?;
-            if !store.forget_host_key(&address, port).await? {
+            if !store
+                .forget_host_key(node.as_deref(), &address, port)
+                .await?
+            {
                 bail!("no host key for {host}");
             }
             println!("forgot the host key of {host}; the next one is pinned");

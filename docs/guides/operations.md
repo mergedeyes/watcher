@@ -14,7 +14,7 @@ Downtimes are listed under System → Downtimes. Over the API, use
 
 | Command | What it does | Ends when |
 |---|---|---|
-| Re-Check Now | Runs the check now. | – |
+| Re-Check Now | Runs the check now. On a [node](nodes.md), only while it is connected. | – |
 | Acknowledge | Stops problem notifications; shows the badge ACK. | the service is OK again, or you remove it |
 | Schedule Downtime | No notifications during the window; shows the badge DOWNTIME. | the end time is reached, or you end it |
 | Mute Notifications | No notifications; shows the badge MUTED. | you unmute |
@@ -116,7 +116,8 @@ Alert type Acknowledgement or Downtime, or over the API with
 ## Turning everything off
 
 System → Process Info has two global switches, for admins: notifications on
-or off, and active checks on or off, for all hosts and services at once.
+or off, and active checks on or off, for all hosts and services at once, also
+those on nodes. A node that isn't connected gets the change when it is back.
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $T" -H 'content-type: application/json' \
@@ -127,5 +128,5 @@ curl -X PUT -H "Authorization: Bearer $T" -H 'content-type: application/json' \
 
 | Page | Shows |
 |---|---|
-| Process Info | Version, PID, running time, when the config was loaded, results in the last 1, 5 and 15 minutes, and how many hosts and services are acknowledged, muted, have checks off, or are in a downtime. |
-| Scheduling Queue | Every service with its last check, next check and interval, and whether its checks are off. |
+| Process Info | Version, PID, running time, when the config was loaded, results in the last 1, 5 and 15 minutes, how many checks run here and on nodes, and how many hosts and services are acknowledged, muted, have checks off, or are in a downtime. |
+| Scheduling Queue | Every service that this Watcher checks itself, with its last check, next check and interval, and whether its checks are off. Checks on [nodes](nodes.md) are only counted. |

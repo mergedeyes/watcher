@@ -39,13 +39,13 @@ from = "Watcher <watcher@example.com>"
 
 | Key | Default | Description |
 |---|---|---|
-| `role` | `standalone` | `standalone`: one server. `hub`: also lets [nodes](../guides/nodes.md) at other sites connect, see [`[hub]`](#hub); needs `[database]`. `node`: only keeps the connection to its hub, see [`[node]`](#node); `watcher node join` sets it. |
+| `role` | `standalone` | `standalone`: one server. `hub`: also lets [nodes](../guides/nodes.md) at other sites connect, see [`[hub]`](#hub); needs `[database]`. `node`: runs the checks its hub sends, see [`[node]`](#node); `watcher node join` sets it. |
 | `instance_name` | | Name of this installation, shown in the sidebar, the page title and the mail subject. |
 | `timezone` | the system's | IANA time zone name, like `Europe/Berlin`. Used for downtime group windows and time periods. `watcher init` and the setup in the browser write it, with this server's zone as the suggestion. |
 | `listen` | `127.0.0.1:8080` | Address and port of the web UI and API. Any address other than loopback needs a database, because logins need one. |
 | `public_url` | | The URL users open Watcher with. Used for links in notifications. With `https://`, session cookies are marked Secure. |
 | `conf_dir` | `conf.d` | Directory with the object files. Every `*.toml` below it is read. |
-| `data_dir` | `data` | Directory for sink buffers, the instance ID, the self-signed certificate, the ACME account and certificate (`acme/`), a hub's certificate authority (`ca/`), a node's certificates (`node/`) and `secret.key`, which encrypts [SSH secrets](../guides/ssh.md#secrets) and the secrets of [two-factor authentication](../guides/web-ui.md#two-factor-authentication). |
+| `data_dir` | `data` | Directory for sink buffers, the instance ID, the self-signed certificate, the ACME account and certificate (`acme/`), a hub's certificate authority (`ca/`), a node's certificates, checks, results and secrets (`node/`) and `secret.key`, which encrypts [SSH secrets](../guides/ssh.md#secrets) and the secrets of [two-factor authentication](../guides/web-ui.md#two-factor-authentication). |
 | `config_mode` | `hybrid` | `hybrid`: web UI and files can both change the config. `files`: the web UI is read-only. `ui`: files are not watched. See [Config mode](../guides/web-ui.md#config-mode). |
 | `check_dirs` | `checks`, then the plugin directories | Where commands without a path are looked up, before `PATH`. |
 
@@ -89,8 +89,11 @@ writes it.
 |---|---|---|
 | `hub` | | Required. The hub's address for nodes, for example `https://hub.example.com:7443`. Without a port, 7443. |
 
-The node keeps its key and certificates in `data_dir/node/`. A node
-ignores the other settings except `data_dir`.
+The node keeps its files in `data_dir/node/`: its key and certificates,
+the checks from the hub, results the hub doesn't have yet, and the secrets
+its checks need, encrypted with the `secret.key` in the same directory. A
+node also uses `data_dir` and `check_dirs`, and ignores all other
+settings.
 
 ## [tls]
 

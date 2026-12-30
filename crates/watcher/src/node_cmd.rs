@@ -12,8 +12,11 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinHandle;
 use tracing::info;
 use watcher_config::{Bootstrap, InstanceRole};
+use watcher_exec::scheduler::Event;
 use watcher_hub::ca::Ca;
-use watcher_hub::{Hub, NodeLink, check_name, join_command, new_join_token, serve_node_link};
+use watcher_hub::{
+    Hub, NodeLink, ResultSinks, check_name, join_command, new_join_token, serve_node_link,
+};
 use watcher_proto::{JoinToken, hub_address, hub_url};
 
 #[derive(clap::Subcommand)]
@@ -172,14 +175,19 @@ fn url_host(url: &str) -> Option<&str> {
 }
 
 /// Lets nodes join and connect to `hub`, which needs a database.
-pub fn start_link(hub: &Arc<Hub>, plan: LinkPlan, database: bool) -> Result<JoinHandle<()>> {
-    if !database {
+pub fn start_link(
+    hub: &Arc<Hub>,
+    plan: LinkPlan,
+    results: Option<ResultSinks>,
+) -> Result<JoinHandle<()>> {
+    let Some(results) = results else {
         bail!("role = \"hub\" needs a database: the hub keeps its nodes there");
-    }
+    };
     let ca = Ca::open_or_create(&plan.data_dir).map_err(|e| anyhow!(e))?;
     hub.enable_nodes(NodeLink {
         ca: Arc::new(ca),
         url: plan.url.clone(),
+        results,
     });
     let listener = std::net::TcpListener::bind(plan.listen)
         .with_context(|| format!("cannot listen for nodes on {}", plan.listen))?;
@@ -188,9 +196,9 @@ pub fn start_link(hub: &Arc<Hub>, plan: LinkPlan, database: bool) -> Result<Join
     Ok(server)
 }
 
-/// `watcher run` with `role = "node"`: keeps the link to the hub until
-/// stopped.
-pub async fn run_node(bootstrap: &Bootstrap) -> Result<ExitCode> {
+/// `watcher run` with `role = "node"`: runs the checks the hub sends and
+/// keeps the link to it until stopped. With `all`, logs every result.
+pub async fn run_node(bootstrap: &Bootstrap, max_concurrent: usize, all: bool) -> Result<ExitCode> {
     let settings = bootstrap
         .node
         .as_ref()
@@ -203,13 +211,14 @@ pub async fn run_node(bootstrap: &Bootstrap) -> Result<ExitCode> {
         }
     };
     info!("running as a node of the hub at {}", settings.hub);
-    watcher_node::run(
-        &settings.hub,
-        &bootstrap.data_dir,
-        &crate::init_cmd::hostname(),
-        shutdown,
-    )
-    .await?;
+    let node = watcher_node::Settings {
+        data_dir: bootstrap.data_dir.clone(),
+        hostname: crate::init_cmd::hostname(),
+        path: bootstrap.check_dirs().search_path().into(),
+        max_concurrent,
+    };
+    let log = |event: &Event| crate::run::print_event(event, all);
+    watcher_node::run(&settings.hub, &node, log, shutdown).await?;
     info!("stopping");
     Ok(ExitCode::SUCCESS)
 }

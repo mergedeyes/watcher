@@ -273,9 +273,12 @@ Manages SSH host keys. Watcher stores a host's key on the first connection.
 
 ```
 watcher hostkey list
-watcher hostkey accept <address>[:<port>]
-watcher hostkey forget <address>[:<port>]
+watcher hostkey accept <address>[:<port>] [--node NAME]
+watcher hostkey forget <address>[:<port>] [--node NAME]
 ```
+
+Each [node](../guides/nodes.md) has its own host keys. For a host that a
+node checks, name the node with `--node`; `list` shows it.
 
 See [Host keys](../guides/ssh.md#host-keys).
 
@@ -312,7 +315,8 @@ watcher node join <hub> --token <token> [-c FILE]
 `watcher.toml`: the one given with `-c`, else `./watcher.toml` or
 `/etc/watcher/watcher.toml`. If none exists, it creates
 `./watcher.toml`. It refuses a `watcher.toml` with another role. After
-`join`, `watcher run` starts the node.
+`join`, `watcher run` starts the node. Of its options, a node uses `--all`
+and `--max-concurrent`.
 
 ```sh
 watcher node join https://hub.example.com:7443 --token wj_… -c /etc/watcher/watcher.toml

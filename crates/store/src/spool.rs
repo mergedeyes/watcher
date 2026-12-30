@@ -99,6 +99,16 @@ impl Spool {
         Ok(spool)
     }
 
+    /// The sequence number of the newest record ever appended.
+    pub fn last(&self) -> u64 {
+        self.next - 1
+    }
+
+    /// Everything up to this sequence number is acknowledged.
+    pub fn acked(&self) -> u64 {
+        self.acked
+    }
+
     /// Records not yet acknowledged.
     pub fn pending(&self) -> u64 {
         self.next - 1 - self.acked
@@ -160,10 +170,23 @@ impl Spool {
         Ok(dropped)
     }
 
-    /// Up to `max` unacknowledged records, oldest first.
+    /// Up to `max` unacknowledged records, oldest first. A record that
+    /// can't be read is skipped: it would never get any better, and would
+    /// hold up all that follow.
     pub fn read<T: DeserializeOwned>(&self, max: usize) -> io::Result<Vec<(u64, T)>> {
+        self.read_after(self.acked, max)
+    }
+
+    /// Like [`Spool::read`], but only records after `seq`: for a sender that
+    /// doesn't wait for each batch to be acknowledged.
+    pub fn read_after<T: DeserializeOwned>(
+        &self,
+        seq: u64,
+        max: usize,
+    ) -> io::Result<Vec<(u64, T)>> {
+        let after = seq.max(self.acked);
         let mut out = Vec::new();
-        for segment in self.segments.iter().filter(|s| s.last > self.acked) {
+        for segment in self.segments.iter().filter(|s| s.last > after) {
             let reader = BufReader::new(File::open(&segment.path)?);
             for line in reader.lines() {
                 let line = line?;
@@ -173,11 +196,19 @@ impl Spool {
                 let Ok(seq) = seq.parse::<u64>() else {
                     continue;
                 };
-                if seq <= self.acked {
+                if seq <= after {
                     continue;
                 }
-                let record = serde_json::from_str(json).map_err(io::Error::other)?;
-                out.push((seq, record));
+                match serde_json::from_str(json) {
+                    Ok(record) => out.push((seq, record)),
+                    Err(err) => {
+                        tracing::warn!(
+                            "skipping unreadable record {seq} in {}: {err}",
+                            segment.path.display()
+                        );
+                        continue;
+                    }
+                }
                 if out.len() >= max {
                     return Ok(out);
                 }
@@ -194,6 +225,21 @@ impl Spool {
         self.acked = seq.min(self.next - 1);
         self.write_cursor()?;
         self.remove_acked()
+    }
+
+    /// Goes on after `seq`, the last record the receiver has. Usually the
+    /// same as [`Spool::ack`]. But a spool that was lost or restored from a
+    /// backup may be behind the receiver, which would take new records for
+    /// ones it has: then the numbering skips ahead. Returns how many pending
+    /// records that gives up.
+    pub fn resume(&mut self, seq: u64) -> io::Result<u64> {
+        let behind = seq >= self.next;
+        let lost = if behind { self.pending() } else { 0 };
+        if behind {
+            self.next = seq + 1;
+        }
+        self.ack(seq)?;
+        Ok(lost)
     }
 
     fn write_cursor(&self) -> io::Result<()> {
@@ -311,6 +357,41 @@ mod tests {
         s.append(&["c".to_string()]).unwrap();
         let got: Vec<_> = values(&s).into_iter().map(|(_, v)| v).collect();
         assert_eq!(got, ["a", "b", "c"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_spool_behind_its_receiver_skips_ahead() {
+        let d = dir("resume");
+        let mut s = Spool::open(&d, 1 << 20).unwrap();
+        s.append(&["a".to_string(), "b".to_string(), "c".to_string()])
+            .unwrap();
+        assert_eq!(s.read_after::<String>(2, 10).unwrap(), [(3, "c".into())]);
+        // An acknowledgement that got lost.
+        assert_eq!(s.resume(1).unwrap(), 0);
+        assert_eq!(values(&s).len(), 2);
+
+        // The receiver is far ahead: this one was restored from a backup.
+        assert_eq!(s.resume(100).unwrap(), 2);
+        assert_eq!(s.pending(), 0);
+        s.append(&["d".to_string()]).unwrap();
+        drop(s);
+        let s = Spool::open(&d, 1 << 20).unwrap();
+        assert_eq!(values(&s), [(101, "d".to_string())]);
+        // Never back.
+        assert_eq!((s.acked(), s.last()), (100, 101));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn unreadable_records_do_not_block_the_rest() {
+        let d = dir("unreadable");
+        let mut s = Spool::open(&d, 1 << 20).unwrap();
+        // JSON writes infinity as null, which is no f64 when read back.
+        s.append(&[1.0, f64::INFINITY, 3.0]).unwrap();
+        assert_eq!(s.read::<f64>(10).unwrap(), [(1, 1.0), (3, 3.0)]);
+        s.ack(3).unwrap();
+        assert_eq!(s.pending(), 0);
         fs::remove_dir_all(&d).unwrap();
     }
 

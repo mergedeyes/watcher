@@ -1,9 +1,8 @@
 # Watcher documentation
 
-This documentation describes Watcher as of November 2026: the
-single-server version, and the first part of nodes, which can join a hub
-and stay connected. Features that are planned but not available yet are
-marked *not yet*.
+This documentation describes Watcher as of December 2026: a single server,
+or a hub with nodes that run the checks at other sites. Features that are
+planned but not available yet are marked *not yet*.
 
 ## Getting started
 
@@ -38,7 +37,7 @@ for common cases.
 - [Alerting recipes](guides/alerting-recipes.md): ready-made setups for reminders, escalations, teams, customers and maintenance windows
 - [Checks over SSH](guides/ssh.md): running checks on the hosts, secrets, host keys
 - [Monitoring Proxmox VE](guides/proxmox.md): cluster, nodes, storages, VMs and containers, backups and updates through the API; discovering VMs and containers
-- [Nodes](guides/nodes.md): a hub and Watchers at other sites that connect to it
+- [Nodes](guides/nodes.md): checks at other sites: setting up a hub and its nodes, what happens while the connection is down
 - [Operations](guides/operations.md): acknowledgements, downtimes, muting, turning checks off
 - [Web UI](guides/web-ui.md): pages, logins, two-factor authentication, editing the configuration
 - [Data](guides/data.md): database, SQL views, Grafana

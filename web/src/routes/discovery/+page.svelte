@@ -83,7 +83,7 @@
 			{@const fresh = offered(d)}
 			<section class="panel">
 				<div class="panel-title">
-					<span><a href={editHref('hosts', d.name)}>{d.name}</a> <span class="muted mono">{d.url}</span></span>
+					<span><a href={editHref('hosts', d.name)}>{d.name}</a> <span class="muted mono">{d.url}</span>{#if d.node}<span class="muted">{` · node ${d.node}`}</span>{/if}</span>
 					<span class="head">
 						<span class="muted">
 							{#if d.running}running…{:else if d.last_run}last run {age(d.last_run, live.now)} ago{:else}not run yet{/if}

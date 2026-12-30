@@ -405,6 +405,7 @@ pub async fn run(
         CommandLine::Argv(argv) => shell_words::join(argv),
         CommandLine::Shell(script) => script.clone(),
         CommandLine::Builtin(_) => return failed("built-in checks run locally".into()),
+        CommandLine::Unsupported(why) => return failed(why.clone()),
     };
     let line = sh_c(&format!(
         "PATH=\"$PATH:{PLUGIN_DIRS}\"; export PATH; {line}"
@@ -532,6 +533,12 @@ pub fn key_line(key: &PublicKey) -> String {
     let mut key = key.clone();
     key.set_comment("");
     key.to_openssh().unwrap_or_default().trim().to_string()
+}
+
+/// A key line from elsewhere, as [`key_line`] writes it; `None` if it isn't
+/// a public key.
+pub fn parse_key_line(line: &str) -> Option<String> {
+    PublicKey::from_openssh(line).ok().map(|key| key_line(&key))
 }
 
 /// `exec sh -c '<script>'` for the login shell. Quotes and backslashes go

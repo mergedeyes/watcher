@@ -102,7 +102,8 @@ impl CheckDirs {
     /// Warnings for services whose program doesn't exist, at the place the
     /// command is written (usually the check). Only direct commands are
     /// checked, not `shell = true` scripts, nor commands that run on the
-    /// host without `copy`.
+    /// host without `copy`, nor those of hosts with a node, whose programs
+    /// are on the node's machine.
     pub fn missing_commands(&self, config: &Config) -> Vec<Diagnostic> {
         let mut found: BTreeMap<(Origin, String), String> = BTreeMap::new();
         for service in &config.services {
@@ -110,6 +111,9 @@ impl CheckDirs {
                 continue;
             };
             if service.settings.run_on == RunOn::Host && !service.settings.copy {
+                continue;
+            }
+            if config.host(service).node.is_some() {
                 continue;
             }
             let Some(program) = argv.first() else {
@@ -208,6 +212,9 @@ command = "check_gone"
 shell = true
 command = "check_gone | head -1"
 
+[check.on_node]
+command = "check_on_node"
+
 [service.here]
 [service.gone]
 [service.script]
@@ -221,6 +228,11 @@ name = "h1"
 
 [[host]]
 name = "h2"
+
+[[host]]
+name = "h3"
+node = "site-a"
+services = ["on_node"]
 "#,
         )
         .unwrap();

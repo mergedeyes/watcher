@@ -28,7 +28,7 @@ pub use bootstrap::{
 pub use check_dirs::CheckDirs;
 pub use expr::{Expr, ExprError};
 pub use jiff::tz::TimeZone;
-pub use load::{load_dir, load_dir_with};
+pub use load::{load_dir, load_dir_with, proxmox_target};
 pub use schedule::Window;
 pub use select::{HostSelector, ServiceSelector};
 
@@ -346,6 +346,8 @@ pub struct Discovery {
     /// The Proxmox VE host.
     pub name: String,
     pub connection: watcher_exec::builtin::proxmox::Connection,
+    /// The host's node, which reaches the API; `None`: the hub does.
+    pub node: Option<String>,
     pub interval: Duration,
     pub origin: Origin,
 }

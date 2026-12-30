@@ -72,7 +72,7 @@ fn hub_with(config: Arc<Config>) -> Arc<Hub> {
         AuthSettings::OFF,
     );
     tokio::spawn(schedule(
-        jobs(&config, &CheckDirs::default()),
+        jobs(&config, &CheckDirs::default(), false),
         HashMap::new(),
         4,
         Arc::new(watcher_exec::ssh::Pool::unavailable("no SSH in tests")),

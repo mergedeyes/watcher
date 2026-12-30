@@ -143,9 +143,32 @@ impl Store {
         ids: &HashMap<String, i32>,
         series: &mut SeriesCache,
     ) -> Result<()> {
-        let Some(last) = batch.iter().map(|(seq, _)| *seq).max() else {
-            return Ok(());
-        };
+        match batch.iter().map(|(seq, _)| *seq).max() {
+            Some(last) => self.write_up_to(source, last, batch, ids, series).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The last sequence number applied for `source`; 0 for none.
+    pub async fn progress(&self, source: &str) -> Result<u64> {
+        let seq: Option<i64> =
+            sqlx::query_scalar("SELECT seq FROM sink_progress WHERE source = $1")
+                .bind(source)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(seq.map_or(0, |s| s as u64))
+    }
+
+    /// Like [`Store::write_sink`], and counts everything up to `last` as
+    /// applied, also records the caller left out of `batch`.
+    pub async fn write_up_to(
+        &self,
+        source: &str,
+        last: u64,
+        batch: &[(u64, Record)],
+        ids: &HashMap<String, i32>,
+        series: &mut SeriesCache,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO sink_progress (source, seq) VALUES ($1, 0) ON CONFLICT DO NOTHING",

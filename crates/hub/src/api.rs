@@ -388,6 +388,12 @@ async fn submit(
         }
     };
     let id = format!("{host}/{name}");
+    let config = hub.config();
+    if let Some(node) = config.service(&id).and_then(|s| hub.runs_on(&config, s)) {
+        return Err(ApiError::BadRequest(format!(
+            "{id} is checked by node {node}; results can only be submitted for passive services"
+        )));
+    }
     let (reply, rx) = oneshot::channel();
     let output = RawOutput {
         termination: Termination::Exited(exit),

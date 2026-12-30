@@ -82,15 +82,16 @@
 
 	function accept(k: HostKey) {
 		if (confirm(`Trust the new key of ${target(k)}?\n${k.offered_fingerprint}`))
-			void act(`New key of ${target(k)} pinned`, () => api.acceptHostKey(k.address, k.port));
+			void act(`New key of ${target(k)} pinned`, () => api.acceptHostKey(k));
 	}
 
 	function forget(k: HostKey) {
 		if (confirm(`Forget the key of ${target(k)}? The next one is pinned.`))
-			void act(`Key of ${target(k)} forgotten`, () => api.forgetHostKey(k.address, k.port));
+			void act(`Key of ${target(k)} forgotten`, () => api.forgetHostKey(k));
 	}
 
 	let changed = $derived(hostKeys.filter((k) => k.offered).length);
+	let onNodes = $derived(hostKeys.some((k) => k.node));
 </script>
 
 <div class="content">
@@ -143,8 +144,8 @@
 					{/if}
 				</form>
 				<p class="muted hint">
-					Hosts: <code>ssh = &#123; user = "monitor", secret = "NAME" &#125;</code>; services: <code>run_on = "host"</code>. API tokens:
-					<code>builtin = "proxmox"</code> with <code>vars.secret = "NAME"</code>
+					Hosts: <code>ssh = &#123; user = "monitor", secret = "NAME" &#125;</code>; services: <code>run_on = "host"</code>. API tokens, for Proxmox VE hosts:
+					<code>proxmox = &#123; secret = "NAME" &#125;</code>
 				</p>
 			</div>
 			{#if secrets.length > 0}
@@ -194,6 +195,7 @@
 					<thead>
 						<tr>
 							<th>Address</th>
+							{#if onNodes}<th>Node</th>{/if}
 							<th>Fingerprint</th>
 							<th>Hosts</th>
 							<th class="hide-narrow">Pinned</th>
@@ -201,9 +203,10 @@
 						</tr>
 					</thead>
 					<tbody>
-						{#each hostKeys as k (`${k.address}:${k.port}`)}
+						{#each hostKeys as k (`${k.node}/${k.address}:${k.port}`)}
 							<tr class:offered={k.offered}>
 								<td class="nowrap">{target(k)}</td>
+								{#if onNodes}<td class="nowrap">{k.node ?? '—'}</td>{/if}
 								<td class="mono">
 									{k.fingerprint ?? ''}
 									{#if k.offered}

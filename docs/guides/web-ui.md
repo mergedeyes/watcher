@@ -105,8 +105,8 @@ Good to know:
 | Notifications | Every notification that was sent: to which contact, over which channel, and whether it arrived. Filter by host, contact, failed deliveries and time range. |
 | Downtimes | Schedule and end downtimes; acknowledged, muted and disabled services. |
 | Nodes | On a hub: which [nodes](nodes.md) are connected; add, join again and remove nodes (admins). |
-| Process Info | Running time and results per minute; switches for notifications and active checks. |
-| Scheduling Queue | When each service is checked next. |
+| Process Info | Running time, results per minute, and how many checks run here and on nodes; switches for notifications and active checks. |
+| Scheduling Queue | When each service is checked next. Checks on [nodes](nodes.md) are counted, not listed. |
 | Configuration | Forms and a file editor for the configuration, secrets, and the VMs and containers that [discovery](proxmox.md#5-accept-vms-and-containers) found (admins). |
 | Account | Your user, password, two-factor authentication and API tokens. |
 | Users | Add, disable and delete accounts, set passwords and admin rights, reset two-factor authentication (admins). |

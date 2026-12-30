@@ -91,6 +91,9 @@ file `data_dir/secret.key`, created with the first secret (mode 0600).
 be decrypted. The same file encrypts the secrets of
 [two-factor authentication](web-ui.md#two-factor-authentication).
 
+A [node](nodes.md#secrets-on-nodes) gets the secrets that its own checks
+use, and no others.
+
 ## Host keys
 
 On the first connection to a host, Watcher stores the host's key (trust on
@@ -107,7 +110,10 @@ monitor@db01: host key changed (SHA256:EuEng...); accept: Configuration → Secr
 | `watcher hostkey accept <address>[:<port>]` | Accepts the changed key. |
 | `watcher hostkey forget <address>[:<port>]` | Deletes the stored key; the next key seen is stored. |
 
-Keys are stored per address and port. SSH host certificates are not
+Keys are stored per address and port, and for each [node](nodes.md) on its
+own: the same private address at two sites is usually two machines. For a
+host that a node checks, add `--node <name>` to `accept` and `forget`; the
+web UI shows the node next to the key. SSH host certificates are not
 supported.
 
 ## How commands run on the host
@@ -143,7 +149,8 @@ Watcher takes `check_raid` from its own
 [check directories](../objects/check.md#commands), uploads it to
 `~/.watcher/checks/check_raid/<hash>` on the host, and runs it from there.
 It uploads again when the script changes or was deleted on the host, and
-removes older versions.
+removes older versions. For a host that a [node](nodes.md) checks, the
+script has to be in the check directories of the node's machine.
 
 Things to know:
 

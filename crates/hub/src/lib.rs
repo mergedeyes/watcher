@@ -11,6 +11,9 @@ pub mod discovery;
 mod link;
 mod list;
 mod locks;
+mod node_config;
+mod node_results;
+mod node_vault;
 mod nodes;
 mod ops;
 pub mod ssh;
@@ -24,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use watcher_config::{CheckDirs, Config};
 use watcher_core::{CheckResult, HostState, ServiceState, StateType};
 use watcher_exec::scheduler::{Control, Event, Job};
@@ -34,6 +37,8 @@ use watcher_store::{HostSpec, ServiceSpec, Store, StoredState};
 pub use auth::AuthSettings;
 pub use config::{ConfigFiles, Reload};
 pub use link::serve as serve_node_link;
+pub use node_config::node_config;
+pub use node_results::{NodeResults, ResultSinks};
 pub use nodes::{NodeLink, TOKEN_TTL, check_name, join_command, new_join_token};
 pub use ops::{DowntimeChange, OpenProblem};
 pub use ssh::{StoreVault, remote};
@@ -125,6 +130,11 @@ pub struct Hub {
     link: OnceLock<NodeLink>,
     /// Nodes connected right now.
     nodes: nodes::Registry,
+    /// Which of their results went to live state.
+    seen: node_results::Seen,
+    /// Tells the sessions of the nodes that the configuration changed, or
+    /// which checks are off, or secrets and host keys.
+    nodes_changed: watch::Sender<()>,
     /// Runs of the discoveries.
     discovery: discovery::Runs,
 }
@@ -178,6 +188,8 @@ impl Hub {
             summary: Mutex::new(None),
             link: OnceLock::new(),
             nodes: nodes::Registry::default(),
+            seen: node_results::Seen::default(),
+            nodes_changed: watch::Sender::new(()),
             discovery: discovery::Runs::default(),
         })
     }
@@ -262,6 +274,19 @@ impl Hub {
             .clone()
     }
 
+    /// The states of services that run on a node that is `wanted`, by
+    /// `host/service`, for whoever runs their checks next.
+    pub fn node_states(&self, wanted: impl Fn(&str) -> bool) -> HashMap<String, ServiceState> {
+        let live = self.read();
+        let config = &live.config;
+        config
+            .services
+            .iter()
+            .filter(|s| node_config::node_of(config, s).is_some_and(&wanted))
+            .filter_map(|s| Some((s.id.clone(), live.services.get(&s.id)?.state.clone())))
+            .collect()
+    }
+
     /// Installs a reloaded configuration and drops state of services that
     /// are gone.
     pub fn set_config(&self, config: Arc<Config>) {
@@ -343,13 +368,16 @@ impl Hub {
     }
 }
 
-/// Scheduler jobs for all services of `config`. Commands are looked up in
-/// `check_dirs` first.
-pub fn jobs(config: &Config, check_dirs: &CheckDirs) -> Vec<Job> {
+/// Jobs for this instance's own scheduler. Commands are looked up in
+/// `check_dirs` first. With `nodes` (on a hub), the checks of hosts that
+/// name a node are left to it (see [`node_config`]); without, there is nobody
+/// else to run them, so all services run here.
+pub fn jobs(config: &Config, check_dirs: &CheckDirs, nodes: bool) -> Vec<Job> {
     let path: Arc<std::ffi::OsStr> = check_dirs.search_path().as_os_str().into();
     config
         .services
         .iter()
+        .filter(|s| !nodes || node_config::node_of(config, s).is_none())
         .map(|service| {
             let settings = &service.settings;
             Job {

@@ -171,8 +171,8 @@ impl Store {
 
     /// Removes node `name`: its certificate and join token stop working.
     /// The row stays while hosts refer to it (also removed hosts, for
-    /// their history), without what the node had reported. `false` if
-    /// there is no such node.
+    /// their history), without what the node had reported, its host keys
+    /// included. `false` if there is no such node.
     pub async fn remove_node(&self, name: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let deleted = sqlx::query(
@@ -191,6 +191,10 @@ impl Store {
         .bind(name)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM ssh_host_keys WHERE node = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(deleted.rows_affected() + reset.rows_affected() > 0)
     }
