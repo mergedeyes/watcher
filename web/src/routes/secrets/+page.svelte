@@ -143,8 +143,8 @@
 					{/if}
 				</form>
 				<p class="muted hint">
-					Hosts: <code>ssh = &#123; user = "monitor", secret = "NAME" &#125;</code>; services: <code>run_on = "host"</code>. API tokens:
-					<code>builtin = "proxmox"</code> with <code>vars.secret = "NAME"</code>
+					Hosts: <code>ssh = &#123; user = "monitor", secret = "NAME" &#125;</code>; services: <code>run_on = "host"</code>. API tokens, for Proxmox VE hosts:
+					<code>proxmox = &#123; secret = "NAME" &#125;</code>
 				</p>
 			</div>
 			{#if secrets.length > 0}

@@ -824,7 +824,7 @@ paths:
         Stored sealed with `secret.key` in the data directory (created on
         first use). `generate` makes an ed25519 key: put `public_key` into
         the target's `authorized_keys`. `token` stores an API token, e.g.
-        for `builtin = "proxmox"`.
+        for Proxmox VE.
       requestBody:
         required: true
         content:
@@ -833,7 +833,7 @@ paths:
               type: object
               required: [name, kind]
               properties:
-                name: { type: string, description: "As in ssh = { secret = ... } or vars.secret" }
+                name: { type: string, description: "As in ssh = { secret = ... } or proxmox = { secret = ... }" }
                 kind: { type: string, enum: [generate, key, password, token] }
                 private_key: { type: string, description: "kind key: ed25519 or ECDSA; OpenSSH, PEM or PuTTY" }
                 passphrase: { type: string, description: "kind key, if encrypted" }
