@@ -7,6 +7,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         // Ordered maps, so equal messages encode to equal bytes.
         .btree_map(".")
+        // Written by hand, without the secret.
+        .skip_debug(["watcher.link.v1.Secret"])
         .compile_fds(files)?;
     println!("cargo:rerun-if-changed=proto");
     Ok(())

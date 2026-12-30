@@ -13,6 +13,7 @@ mod list;
 mod locks;
 mod node_config;
 mod node_results;
+mod node_vault;
 mod nodes;
 mod ops;
 pub mod ssh;
@@ -132,7 +133,7 @@ pub struct Hub {
     /// Which of their results went to live state.
     seen: node_results::Seen,
     /// Tells the sessions of the nodes that the configuration changed, or
-    /// which checks are off.
+    /// which checks are off, or secrets and host keys.
     nodes_changed: watch::Sender<()>,
     /// Runs of the discoveries.
     discovery: discovery::Runs,

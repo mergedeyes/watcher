@@ -5,7 +5,7 @@
 use crate::Hub;
 use crate::api::ApiError;
 use crate::auth::{CurrentUser, admin_user};
-use axum::extract::{Extension, Json, Path, State};
+use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -38,6 +38,22 @@ impl StoreVault {
         }
     }
 
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Opens what the database has for the secret `name`.
+    pub(crate) fn unseal(
+        &self,
+        name: &str,
+        stored: Option<(String, Vec<u8>)>,
+    ) -> Result<Credential, String> {
+        let (kind, sealed) =
+            stored.ok_or("no such secret (watcher secret, or Configuration → Secrets)")?;
+        let kind = Kind::parse(&kind).ok_or_else(|| format!("unknown kind {kind:?}"))?;
+        self.sealer(false)?.unseal(name, kind, &sealed)
+    }
+
     /// The sealer; with `create`, `secret.key` is made if missing.
     pub(crate) fn sealer(&self, create: bool) -> Result<Arc<Sealer>, String> {
         let mut cached = self.sealer.lock().unwrap_or_else(|e| e.into_inner());
@@ -56,14 +72,8 @@ impl StoreVault {
 impl Vault for StoreVault {
     fn credential<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Credential, String>> {
         Box::pin(async move {
-            let (kind, sealed) = self
-                .store
-                .secret(name)
-                .await
-                .map_err(|e| format!("database: {e}"))?
-                .ok_or("no such secret (watcher secret, or Configuration → Secrets)")?;
-            let kind = Kind::parse(&kind).ok_or_else(|| format!("unknown kind {kind:?}"))?;
-            self.sealer(false)?.unseal(name, kind, &sealed)
+            let stored = self.store.secret(name).await;
+            self.unseal(name, stored.map_err(|e| format!("database: {e}"))?)
         })
     }
 
@@ -77,7 +87,7 @@ impl Vault for StoreVault {
             let line = ssh::key_line(key);
             let trusted = self
                 .store
-                .check_host_key(address, port, &line)
+                .check_host_key(None, address, port, &line)
                 .await
                 .map_err(|e| format!("database: {e}"))?;
             match trusted {
@@ -135,6 +145,13 @@ fn access(hub: &Hub) -> Result<(&Access, &StoreVault), ApiError> {
         ApiError::Unavailable("SSH needs a database and watcher.toml (data_dir)".into())
     })?;
     Ok((access, vault))
+}
+
+/// After a change of secrets or host keys: hosts that refused the login are
+/// tried again, and nodes get what they use.
+fn changed(hub: &Hub, access: &Access) {
+    access.pool.reset_failed();
+    hub.nodes_changed.send_replace(());
 }
 
 #[derive(Debug, Serialize)]
@@ -259,7 +276,7 @@ pub(crate) async fn create_secret(
         sealed: &sealed,
     };
     vault.store.put_secret(&secret, body.replace).await?;
-    access.pool.reset_failed();
+    changed(&hub, access);
     tracing::info!("{by}: stored secret {name} ({kind})");
     let now = SystemTime::now();
     let info = SecretInfo {
@@ -293,10 +310,11 @@ pub(crate) async fn delete_secret(
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let by = admin_user(&hub, &user)?;
-    let (_, vault) = access(&hub)?;
+    let (access, vault) = access(&hub)?;
     if !vault.store.delete_secret(&name).await? {
         return Err(ApiError::NotFound(format!("no secret {name:?}")));
     }
+    changed(&hub, access);
     tracing::info!("{by}: deleted secret {name}");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -307,11 +325,13 @@ pub(crate) struct HostKeyView {
     key: HostKey,
     fingerprint: Option<String>,
     offered_fingerprint: Option<String>,
-    /// Hosts at this address and port.
+    /// Hosts at this address and port, as seen by its node.
     hosts: Vec<String>,
 }
 
-fn host_key_view(config: &Config, key: HostKey) -> HostKeyView {
+fn host_key_view(hub: &Hub, config: &Config, key: HostKey) -> HostKeyView {
+    // Without the role `hub`, checks of hosts with a node run here too.
+    let nodes = hub.link.get().is_some();
     HostKeyView {
         fingerprint: ssh::fingerprint(&key.key),
         offered_fingerprint: key.offered.as_deref().and_then(ssh::fingerprint),
@@ -319,7 +339,9 @@ fn host_key_view(config: &Config, key: HostKey) -> HostKeyView {
             .hosts
             .iter()
             .filter(|h| {
-                h.address == key.address && h.ssh.as_ref().is_some_and(|s| s.port == key.port)
+                h.address == key.address
+                    && h.node.as_ref().filter(|_| nodes) == key.node.as_ref()
+                    && h.ssh.as_ref().is_some_and(|s| s.port == key.port)
             })
             .map(|h| h.name.clone())
             .collect(),
@@ -338,9 +360,16 @@ pub(crate) async fn host_keys(
     let list = vault.store.host_keys().await?;
     Ok(Json(
         list.into_iter()
-            .map(|k| host_key_view(&config, k))
+            .map(|k| host_key_view(&hub, &config, k))
             .collect(),
     ))
+}
+
+/// Whose host key is meant.
+#[derive(Debug, Deserialize)]
+pub(crate) struct OfNode {
+    /// The node that connects to the host; without it, the hub.
+    node: Option<String>,
 }
 
 /// `POST /ssh/hostkeys/{address}/{port}/accept`: pins the offered key.
@@ -348,22 +377,23 @@ pub(crate) async fn accept_host_key(
     State(hub): Shared,
     user: User,
     Path((address, port)): Path<(String, u16)>,
+    Query(of): Query<OfNode>,
 ) -> Result<Json<HostKeyView>, ApiError> {
     let by = admin_user(&hub, &user)?;
     let (access, vault) = access(&hub)?;
     let key = vault
         .store
-        .accept_host_key(&address, port)
+        .accept_host_key(of.node.as_deref(), &address, port)
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("no new key for {}", host_port(&address, port)))
         })?;
-    access.pool.reset_failed();
+    changed(&hub, access);
     tracing::info!(
         "{by}: accepted the new host key of {}",
         host_port(&address, port)
     );
-    Ok(Json(host_key_view(&hub.config(), key)))
+    Ok(Json(host_key_view(&hub, &hub.config(), key)))
 }
 
 /// `DELETE /ssh/hostkeys/{address}/{port}`: the next key is pinned.
@@ -371,16 +401,18 @@ pub(crate) async fn forget_host_key(
     State(hub): Shared,
     user: User,
     Path((address, port)): Path<(String, u16)>,
+    Query(of): Query<OfNode>,
 ) -> Result<StatusCode, ApiError> {
     let by = admin_user(&hub, &user)?;
     let (access, vault) = access(&hub)?;
-    if !vault.store.forget_host_key(&address, port).await? {
+    let node = of.node.as_deref();
+    if !vault.store.forget_host_key(node, &address, port).await? {
         return Err(ApiError::NotFound(format!(
             "no host key for {}",
             host_port(&address, port)
         )));
     }
-    access.pool.reset_failed();
+    changed(&hub, access);
     tracing::info!("{by}: forgot the host key of {}", host_port(&address, port));
     Ok(StatusCode::NO_CONTENT)
 }

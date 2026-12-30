@@ -14,6 +14,7 @@ mod outbox;
 mod results;
 mod states;
 mod tls;
+mod vault;
 
 pub use jobs::jobs;
 pub use results::to_proto;
@@ -39,6 +40,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Code, Status, Streaming};
 use tracing::{info, warn};
+use vault::Vault;
 use watcher_exec::run_with;
 use watcher_exec::scheduler::{Control, Event, schedule};
 use watcher_exec::ssh::{self, Pool};
@@ -62,6 +64,8 @@ const CONFIG: &str = "config.pb";
 const STATES: &str = "states.pb";
 /// The last [`Pause`] from the hub, encoded.
 const PAUSE: &str = "pause.pb";
+/// The last [`Vault`](watcher_proto::Vault) from the hub, encrypted.
+const VAULT: &str = "vault.pb";
 /// Results the hub doesn't have yet.
 const SPOOL: &str = "spool";
 /// Disk space for them, the same as a sink's default. Beyond it, the oldest
@@ -193,7 +197,7 @@ pub async fn join(url: &str, token: &JoinToken, data_dir: &Path) -> Result<Joine
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let replaced = joined(data_dir);
     // Checks and states from an earlier hub or name are not this node's.
-    for name in [CONFIG, STATES, PAUSE] {
+    for name in [CONFIG, STATES, PAUSE, VAULT] {
         match std::fs::remove_file(dir.join(name)) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                 return Err(err)
@@ -230,14 +234,22 @@ fn write(path: &Path, data: &[u8], private: bool) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
+/// The contents of `path`; `None` if there is no such file.
+fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// A message from the hub kept in file `name`; empty if there is none.
 fn stored<M: Message + Default>(data_dir: &Path, name: &str) -> M {
     let path = files_dir(data_dir).join(name);
-    let message = match std::fs::read(&path) {
-        Ok(data) => M::decode(data.as_slice()).map_err(|e| e.to_string()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return M::default(),
-        Err(err) => Err(err.to_string()),
-    };
+    let message = read(&path).and_then(|data| match data {
+        Some(data) => M::decode(data.as_slice()).map_err(|e| e.to_string()),
+        None => Ok(M::default()),
+    });
     // The hub sends it again, so this only matters while it is away.
     message.unwrap_or_else(|err| {
         warn!("cannot read {}: {err}", path.display());
@@ -267,6 +279,7 @@ struct Node<'a> {
     control: mpsc::Sender<Control>,
     outbox: Outbox,
     states: States,
+    vault: Arc<Vault>,
     pool: Arc<Pool>,
 }
 
@@ -358,6 +371,7 @@ async fn session(host: &str, port: u16, node: &Node<'_>, connected: &mut bool) -
             result?.map_err(|status| ended(status, &url))
         }
         result = node.outbox.send(acked, &tx) => result,
+        () = node.vault.report(&tx) => bail!("the connection to the hub is gone"),
     }
 }
 
@@ -382,6 +396,10 @@ async fn receive(
                 keep_message(&node.settings.data_dir, CONFIG, &config);
                 let jobs = jobs(config, &node.settings.path);
                 node.control(Control::Reload { jobs, states }).await?;
+            }
+            Some(hub_message::Kind::Vault(vault)) => {
+                node.vault.reload(vault);
+                node.pool.reset_failed();
             }
             Some(hub_message::Kind::Pause(off)) => {
                 keep_message(&node.settings.data_dir, PAUSE, &off);
@@ -419,8 +437,9 @@ pub async fn run(
         info!("{} results from before wait for the hub", outbox.pending());
     }
     let states = States::load(files_dir(&settings.data_dir).join(STATES));
-    // Secrets stay on the hub for now, so checks that need one fail.
-    let pool = Arc::new(Pool::unavailable("checks on nodes can't use secrets yet"));
+    let dir = files_dir(&settings.data_dir);
+    let vault = Arc::new(Vault::open(&dir, dir.join(VAULT))?);
+    let pool = Arc::new(Pool::new(vault.clone()));
     let (control, control_rx) = mpsc::channel(64);
     let (events_tx, mut events) = mpsc::channel(256);
     // Waits in the channel, so checks that are off don't run at the start.
@@ -440,6 +459,7 @@ pub async fn run(
         control,
         outbox,
         states,
+        vault,
         pool,
     };
     let link = keep_link(&host, port, &node);

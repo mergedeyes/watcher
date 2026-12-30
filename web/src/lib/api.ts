@@ -434,6 +434,8 @@ export interface Discovery {
 
 /** A pinned SSH host key, and a changed one waiting for acceptance. */
 export interface HostKey {
+	/** The node that connects to the host; null: the hub itself. */
+	node: string | null;
 	address: string;
 	port: number;
 	key: string;
@@ -763,9 +765,10 @@ export const api = {
 	createSecret: (secret: NewSecret) => send<Secret>('POST', '/ssh/secrets', secret),
 	deleteSecret: (name: string) => send<void>('DELETE', `/ssh/secrets/${seg(name)}`),
 	hostKeys: () => get<HostKey[]>('/ssh/hostkeys'),
-	acceptHostKey: (address: string, port: number) =>
-		send<HostKey>('POST', `/ssh/hostkeys/${seg(address)}/${port}/accept`),
-	forgetHostKey: (address: string, port: number) => send<void>('DELETE', `/ssh/hostkeys/${seg(address)}/${port}`),
+	acceptHostKey: ({ address, port, node }: HostKey) =>
+		send<HostKey>('POST', `/ssh/hostkeys/${seg(address)}/${port}/accept${node ? `?node=${seg(node)}` : ''}`),
+	forgetHostKey: ({ address, port, node }: HostKey) =>
+		send<void>('DELETE', `/ssh/hostkeys/${seg(address)}/${port}${node ? `?node=${seg(node)}` : ''}`),
 
 	config: () => get<ConfigOverview>('/config'),
 	configFile: (path: string) => get<ConfigFile>(`/config/files/${path.split('/').map(seg).join('/')}`),

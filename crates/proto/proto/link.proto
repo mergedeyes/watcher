@@ -41,6 +41,7 @@ message NodeMessage {
     Hello hello = 1;
     Results results = 2;
     CheckRun check_run = 3;
+    HostKey host_key = 4;
   }
 }
 
@@ -60,6 +61,7 @@ message HubMessage {
     Pause pause = 4;
     RunNow run_now = 5;
     RunCheck run_check = 6;
+    Vault vault = 7;
   }
 }
 
@@ -299,4 +301,41 @@ message CheckRun {
   string stdout = 6;
   string stderr = 7;
   uint64 duration_ns = 8;
+}
+
+// What the node's checks need to log in to hosts: replaces what was sent
+// before. Sent before Config and whenever it changes. The node keeps it on
+// disk, encrypted.
+message Vault {
+  // The secrets that checks of this node use, no others.
+  repeated Secret secrets = 1;
+  // The host keys pinned for this node.
+  repeated HostKey host_keys = 2;
+}
+
+message Secret {
+  string name = 1;
+  // `key`, `password` or `token`.
+  string kind = 2;
+  // As the hub seals it: an OpenSSH private key, the password, or a token's
+  // ID and secret on two lines.
+  bytes value = 3;
+  // Set instead of `value`: why the hub can't read it.
+  string problem = 4;
+}
+
+// An SSH host key. From the node: one a host presented that isn't pinned
+// yet, or differs from the pinned one.
+message HostKey {
+  string address = 1;
+  uint32 port = 2;
+  // As in known_hosts: `ssh-ed25519 AAAA...`.
+  string key = 3;
+}
+
+// The node's file with its secrets, before encryption. Never sent.
+message StoredVault {
+  Vault vault = 1;
+  // Pinned by the node; not in the hub's list yet.
+  repeated HostKey new_host_keys = 2;
 }

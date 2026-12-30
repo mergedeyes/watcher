@@ -4,6 +4,7 @@
 use crate::Hub;
 use crate::node_config::node_config;
 use crate::node_results::{Intake, NodeResults, source, store as store_results};
+use crate::node_vault;
 use crate::nodes::{Line, NodeLink};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -20,8 +21,8 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{info, warn};
 use watcher_proto::link_server::{Link, LinkServer};
 use watcher_proto::{
-    Config, HubMessage, JoinReply, JoinRequest, JoinToken, KnownState, NodeMessage, Welcome,
-    fingerprint, hub_message, node_message,
+    Config, HostKey, HubMessage, JoinReply, JoinRequest, JoinToken, KnownState, NodeMessage,
+    Welcome, fingerprint, hub_message, node_message,
 };
 use watcher_store::Store;
 
@@ -123,7 +124,12 @@ fn peer(addr: Option<SocketAddr>) -> String {
 }
 
 /// Takes in the node's messages until it goes.
-async fn receive(inbound: &mut Streaming<NodeMessage>, intake: &Intake<'_>, line: &Line) {
+async fn receive(
+    inbound: &mut Streaming<NodeMessage>,
+    intake: &Intake<'_>,
+    line: &Line,
+    host_keys: &mpsc::UnboundedSender<HostKey>,
+) {
     while let Ok(Some(message)) = inbound.message().await {
         match message.kind {
             Some(node_message::Kind::Results(results)) => {
@@ -132,23 +138,35 @@ async fn receive(inbound: &mut Streaming<NodeMessage>, intake: &Intake<'_>, line
                 }
             }
             Some(node_message::Kind::CheckRun(run)) => line.ran(run),
+            Some(node_message::Kind::HostKey(key)) => {
+                let _ = host_keys.send(key);
+            }
             // A newer node may send more than this version knows.
             Some(node_message::Kind::Hello(_)) | None => {}
         }
     }
 }
 
-/// Sends node `name` its checks and which of them are off, now and whenever
-/// they change, until the session is gone.
+/// The command line stores secrets and host keys without telling the server,
+/// so nodes that use some get changes within this time.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
+/// Sooner when the database didn't answer.
+const RETRY: Duration = Duration::from_secs(5);
+
+/// Sends node `name` its checks, which of them are off, and the secrets and
+/// host keys they need, now and whenever they change, until the session is
+/// gone.
 async fn send_updates(hub: &Hub, name: &str, tx: &mpsc::Sender<Result<HubMessage, Status>>) {
     // Subscribed before the first read, so no change is missed.
     let mut changed = hub.nodes_changed.subscribe();
     let send = async |kind| tx.send(Ok(HubMessage { kind: Some(kind) })).await.is_ok();
-    let mut paused = None;
-    let mut seen: Option<Arc<watcher_config::Config>> = None;
-    let mut sent = None;
+    let store = hub.ssh.get().and_then(|access| access.vault.as_ref());
+    let mut config = hub.config();
+    let mut checks = node_config(&config, name);
+    let (mut paused, mut vault, mut sent) = (None, None, None);
     loop {
-        // First, so that a new check that is off never runs.
+        // The checks come last, so that a new one that is off never runs,
+        // and one that logs in to its host can.
         let pause = hub.node_pause(name);
         if paused.as_ref() != Some(&pause) {
             if !send(hub_message::Kind::Pause(pause.clone())).await {
@@ -156,30 +174,46 @@ async fn send_updates(hub: &Hub, name: &str, tx: &mpsc::Sender<Result<HubMessage
             }
             paused = Some(pause);
         }
-        let config = hub.config();
-        // Mostly only flags changed; then the checks need no comparing.
-        if !seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &config)) {
-            let checks = node_config(&config, name);
-            seen = Some(config);
-            if sent.as_ref() != Some(&checks) {
-                info!("sending node {name} its {} checks", checks.jobs.len());
-                let states = hub.node_states(|node| node == name).into_iter();
-                let states = states.map(|(service, state)| KnownState {
-                    service,
-                    state: Some((&state).into()),
-                });
-                let message = Config {
-                    states: states.collect(),
-                    ..checks.clone()
-                };
-                if !send(hub_message::Kind::Config(message)).await {
-                    return;
+        let mut again = LOOK_AGAIN;
+        if let Some(store) = store {
+            match node_vault::vault(store, name, &checks.jobs).await {
+                Ok(new) if vault.as_ref() == Some(&new) => {}
+                Ok(new) => {
+                    if !send(hub_message::Kind::Vault(new.clone())).await {
+                        return;
+                    }
+                    vault = Some(new);
                 }
-                sent = Some(checks);
+                Err(err) => {
+                    warn!("cannot read the secrets for node {name}: {err}");
+                    again = RETRY;
+                }
             }
         }
-        if changed.changed().await.is_err() {
+        if sent.as_ref() != Some(&checks) {
+            info!("sending node {name} its {} checks", checks.jobs.len());
+            let states = hub.node_states(|node| node == name).into_iter();
+            let states = states.map(|(service, state)| KnownState {
+                service,
+                state: Some((&state).into()),
+            });
+            let message = Config {
+                states: states.collect(),
+                ..checks.clone()
+            };
+            if !send(hub_message::Kind::Config(message)).await {
+                return;
+            }
+            sent = Some(checks.clone());
+        }
+        if let Ok(Err(_)) = tokio::time::timeout(again, changed.changed()).await {
             return;
+        }
+        // Mostly only flags changed; then the checks are the same.
+        let current = hub.config();
+        if !Arc::ptr_eq(&current, &config) {
+            checks = node_config(&current, name);
+            config = current;
         }
     }
 }
@@ -287,12 +321,14 @@ impl Link for Service {
         tokio::spawn(async move {
             let results = &hub.link.get().expect("serve checked it").results;
             let (intake, waiting) = Intake::new(&hub, results, &name, acked);
+            let (keys_tx, keys) = mpsc::unbounded_channel();
             // The session lasts until the node goes or the hub ends it.
             let why = tokio::select! {
                 why = closed => why.ok(),
-                () = receive(&mut inbound, &intake, &line) => None,
+                () = receive(&mut inbound, &intake, &line, &keys_tx) => None,
                 () = store_results(&store, results, &name, waiting, &tx) => None,
                 () = send_updates(&hub, &name, &tx) => None,
+                () = node_vault::store_host_keys(&hub, &name, keys) => None,
             };
             // Whatever it still had to send comes later: notify what is
             // known now.

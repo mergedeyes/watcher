@@ -535,6 +535,12 @@ pub fn key_line(key: &PublicKey) -> String {
     key.to_openssh().unwrap_or_default().trim().to_string()
 }
 
+/// A key line from elsewhere, as [`key_line`] writes it; `None` if it isn't
+/// a public key.
+pub fn parse_key_line(line: &str) -> Option<String> {
+    PublicKey::from_openssh(line).ok().map(|key| key_line(&key))
+}
+
 /// `exec sh -c '<script>'` for the login shell. Quotes and backslashes go
 /// outside the single quotes, escaped, which POSIX shells and fish read
 /// alike (fish takes `\\` and `\'` in single quotes as escapes).

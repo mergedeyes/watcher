@@ -147,7 +147,8 @@ impl Credential {
         }
     }
 
-    fn to_bytes(&self) -> Result<Vec<u8>, String> {
+    /// The credential in plain text, for [`Credential::from_bytes`].
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         match self {
             Credential::Key(key) => key
                 .to_openssh(LineEnding::LF)
@@ -158,7 +159,7 @@ impl Credential {
         }
     }
 
-    fn from_bytes(kind: Kind, bytes: &[u8]) -> Result<Self, String> {
+    pub fn from_bytes(kind: Kind, bytes: &[u8]) -> Result<Self, String> {
         match kind {
             Kind::Key => PrivateKey::from_openssh(bytes)
                 .map(|key| Credential::Key(Box::new(key)))

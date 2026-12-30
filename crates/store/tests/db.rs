@@ -733,10 +733,30 @@ async fn secrets_and_host_keys() {
         assert_eq!(store.secret("monitor").await.unwrap(), None);
 
         // Pinned on first use; another key is offered, then accepted.
-        assert!(store.check_host_key("db1", 22, "key-a").await.unwrap());
-        assert!(store.check_host_key("db1", 22, "key-a").await.unwrap());
-        assert!(store.check_host_key("db1", 2222, "key-b").await.unwrap());
-        assert!(!store.check_host_key("db1", 22, "key-b").await.unwrap());
+        assert!(
+            store
+                .check_host_key(None, "db1", 22, "key-a")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .check_host_key(None, "db1", 22, "key-a")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .check_host_key(None, "db1", 2222, "key-b")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .check_host_key(None, "db1", 22, "key-b")
+                .await
+                .unwrap()
+        );
         let keys = store.host_keys().await.unwrap();
         assert_eq!(keys.len(), 2);
         assert_eq!(
@@ -748,13 +768,82 @@ async fn secrets_and_host_keys() {
             (22, "key-a", Some("key-b"))
         );
         assert!(keys[0].offered_at.is_some());
-        let accepted = store.accept_host_key("db1", 22).await.unwrap().unwrap();
+        let accepted = store
+            .accept_host_key(None, "db1", 22)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((accepted.key.as_str(), accepted.offered), ("key-b", None));
-        assert!(store.accept_host_key("db1", 22).await.unwrap().is_none());
-        assert!(store.check_host_key("db1", 22, "key-b").await.unwrap());
+        assert!(
+            store
+                .accept_host_key(None, "db1", 22)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .check_host_key(None, "db1", 22, "key-b")
+                .await
+                .unwrap()
+        );
 
-        assert!(store.forget_host_key("db1", 22).await.unwrap());
-        assert!(store.check_host_key("db1", 22, "key-c").await.unwrap());
+        assert!(store.forget_host_key(None, "db1", 22).await.unwrap());
+        assert!(
+            store
+                .check_host_key(None, "db1", 22, "key-c")
+                .await
+                .unwrap()
+        );
+
+        // The same address at another site is another machine.
+        let site = Some("site-a");
+        assert!(
+            store
+                .check_host_key(site, "db1", 22, "key-d")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .check_host_key(site, "db1", 22, "key-e")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .check_host_key(None, "db1", 22, "key-c")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .accept_host_key(None, "db1", 22)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let accepted = store
+            .accept_host_key(site, "db1", 22)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (accepted.node.as_deref(), accepted.key.as_str()),
+            (site, "key-e")
+        );
+        // It goes with its node.
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        store
+            .set_node_token("site-a", b"hash", expires, false)
+            .await
+            .unwrap();
+        assert!(store.remove_node("site-a").await.unwrap());
+        let keys = store.host_keys().await.unwrap();
+        assert!(
+            keys.len() == 2 && keys.iter().all(|k| k.node.is_none()),
+            "{keys:?}"
+        );
     })
     .await;
 }

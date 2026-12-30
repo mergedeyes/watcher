@@ -1,6 +1,9 @@
 //! A node joining a hub, keeping its session and running its checks,
 //! against a real database; those tests run when `WATCHER_TEST_POSTGRES_URL` is set (see compose.yaml).
 
+#[path = "../../exec/tests/server/mod.rs"]
+mod ssh_server;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
@@ -17,9 +20,11 @@ use tower::ServiceExt;
 use watcher_config::{CheckDirs, Config, load_dir};
 use watcher_core::{Format, RawOutput, ServiceState, State, StateType, Termination, evaluate};
 use watcher_exec::scheduler::Event;
+use watcher_exec::ssh::{self, Credential, Pool};
 use watcher_hub::ca::Ca;
 use watcher_hub::{
-    AuthSettings, Hub, NodeLink, NodeResults, ResultSinks, new_join_token, serve_node_link,
+    AuthSettings, Hub, NodeLink, NodeResults, ResultSinks, StoreVault, new_join_token,
+    serve_node_link,
 };
 use watcher_node::Settings;
 use watcher_proto::{JoinToken, fingerprint};
@@ -508,6 +513,122 @@ services = ["often", "rare", "backup"]
     node.abort();
 
     for dir in [hub_dir, node_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn nodes_log_in_with_the_hubs_secrets() {
+    let Some(url) = database("secrets").await else {
+        eprintln!("skipped: set WATCHER_TEST_POSTGRES_URL");
+        return;
+    };
+    let key = |name| match Credential::generate(name).unwrap() {
+        Credential::Key(key) => *key,
+        _ => unreachable!(),
+    };
+    let home = temp_dir("secrets-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let client = key("client").public_key().clone();
+    let (port, _) = ssh_server::start(&home, key("host"), client, "hunter2").await;
+
+    let store = Arc::new(Store::connect(&url).await.unwrap());
+    let (hub_dir, node_dir) = (temp_dir("secrets-hub"), temp_dir("secrets-node"));
+    let ca = Arc::new(Ca::open_or_create(&hub_dir).unwrap());
+    let config = config(&format!(
+        r#"
+[service.app]
+command = "echo via ssh"
+run_on = "host"
+interval = "1s"
+
+[[host]]
+name = "remote"
+address = "127.0.0.1"
+node = "site-a"
+ssh = {{ user = "monitor", secret = "monitor", port = {port} }}
+host_check = false
+services = ["app"]
+"#
+    ));
+    let Running {
+        hub,
+        hub_url,
+        server,
+        live: _live,
+    } = start_hub(config, &store, &ca, 0).await;
+    let vault = Arc::new(StoreVault::new(store.clone(), hub_dir.clone()));
+    hub.enable_ssh(Arc::new(Pool::new(vault.clone())), Some(vault));
+    let (token, _) = new_join_token(&store, &ca, "site-a", false).await.unwrap();
+    watcher_node::join(&hub_url, &token, &node_dir)
+        .await
+        .unwrap();
+
+    // The node says the same as the hub would.
+    let (mut events, node) = start(&hub_url, &node_dir);
+    let missing = "check could not be run: secret \"monitor\": no such secret (watcher secret, or Configuration → Secrets)";
+    result(&mut events, "remote/app", missing).await;
+
+    // Stored on the hub: the node gets it at once.
+    let secret = json!({ "name": "monitor", "kind": "password", "password": "hunter2" });
+    let (status, body) = call(&hub, "POST", "/api/v1/ssh/secrets", Some(secret)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    result(&mut events, "remote/app", "via ssh").await;
+
+    // The host key the node pinned is on the hub.
+    let host_key = async |offered: bool| {
+        for _ in 0..100 {
+            let (_, keys) = call(&hub, "GET", "/api/v1/ssh/hostkeys", None).await;
+            if let Some(key) = keys.get(0)
+                && key["offered"].is_null() != offered
+            {
+                return key.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no host key with offered = {offered}");
+    };
+    let pinned = host_key(false).await;
+    assert_eq!(pinned["node"], "site-a");
+    assert_eq!(pinned["hosts"], json!(["remote"]));
+
+    // Another key is pinned now: the node refuses the host's, until it is
+    // accepted on the hub.
+    node.abort();
+    store
+        .forget_host_key(Some("site-a"), "127.0.0.1", port)
+        .await
+        .unwrap();
+    let other = ssh::key_line(key("other").public_key());
+    store
+        .check_host_key(Some("site-a"), "127.0.0.1", port, &other)
+        .await
+        .unwrap();
+    // Started without its own copy, so that it can't log in before the hub
+    // has said which key counts.
+    std::fs::remove_file(node_dir.join("node/vault.pb")).unwrap();
+    let (mut events, node) = start(&hub_url, &node_dir);
+    let offered = host_key(true).await;
+    assert_eq!(offered["offered"], pinned["key"]);
+    let uri = format!("/api/v1/ssh/hostkeys/127.0.0.1/{port}/accept");
+    let (status, _) = call(&hub, "POST", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the hub's own keys");
+    while events.try_recv().is_ok() {}
+    let (status, body) = call(&hub, "POST", &format!("{uri}?node=site-a"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    result(&mut events, "remote/app", "via ssh").await;
+
+    // The hub is gone and the node restarts: it still logs in.
+    node.abort();
+    server.abort();
+    let _ = server.await;
+    let (mut events, node) = start(&hub_url, &node_dir);
+    result(&mut events, "remote/app", "via ssh").await;
+    node.abort();
+    let data = std::fs::read(node_dir.join("node/vault.pb")).unwrap();
+    assert!(!data.windows(7).any(|w| w == b"hunter2"));
+
+    for dir in [hub_dir, node_dir, home] {
         let _ = std::fs::remove_dir_all(dir);
     }
 }

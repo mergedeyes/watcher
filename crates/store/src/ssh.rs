@@ -34,6 +34,8 @@ pub struct NewSecret<'a> {
 /// A pinned host key, and a different one the host presented since.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HostKey {
+    /// The node that connects to the host; `None`: the hub itself.
+    pub node: Option<String>,
     pub address: String,
     pub port: u16,
     pub key: String,
@@ -44,13 +46,22 @@ pub struct HostKey {
     pub offered_at: Option<SystemTime>,
 }
 
-type HostKeyRow = (String, i32, String, f64, Option<String>, Option<f64>);
+type HostKeyRow = (
+    String,
+    String,
+    i32,
+    String,
+    f64,
+    Option<String>,
+    Option<f64>,
+);
 
-const HOST_KEY_COLUMNS: &str = "address, port, key, extract(epoch FROM pinned)::float8,
+const HOST_KEY_COLUMNS: &str = "node, address, port, key, extract(epoch FROM pinned)::float8,
     offered, extract(epoch FROM offered_at)::float8";
 
-fn host_key((address, port, key, pinned, offered, offered_at): HostKeyRow) -> HostKey {
+fn host_key((node, address, port, key, pinned, offered, offered_at): HostKeyRow) -> HostKey {
     HostKey {
+        node: Some(node).filter(|n| !n.is_empty()),
         address,
         port: u16::try_from(port).unwrap_or_default(),
         key,
@@ -132,24 +143,33 @@ impl Store {
     }
 
     pub async fn host_keys(&self) -> Result<Vec<HostKey>> {
-        let sql = format!("SELECT {HOST_KEY_COLUMNS} FROM ssh_host_keys ORDER BY address, port");
+        let sql =
+            format!("SELECT {HOST_KEY_COLUMNS} FROM ssh_host_keys ORDER BY node, address, port");
         let rows: Vec<HostKeyRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.into_iter().map(host_key).collect())
     }
 
-    /// Checks the key a host presents. The first key is pinned; a different
-    /// one is recorded as offered and `false` is returned.
-    pub async fn check_host_key(&self, address: &str, port: u16, key: &str) -> Result<bool> {
+    /// Checks the key a host presents to `node` (`None`: to the hub). The
+    /// first key is pinned; a different one is recorded as offered and
+    /// `false` is returned.
+    pub async fn check_host_key(
+        &self,
+        node: Option<&str>,
+        address: &str,
+        port: u16,
+        key: &str,
+    ) -> Result<bool> {
         let pinned: String = sqlx::query_scalar(
-            "INSERT INTO ssh_host_keys (address, port, key) VALUES ($1, $2, $3)
-             ON CONFLICT (address, port) DO UPDATE SET address = excluded.address
+            "INSERT INTO ssh_host_keys (address, port, key, node) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (node, address, port) DO UPDATE SET address = excluded.address
              RETURNING key",
         )
         .bind(address)
         .bind(i32::from(port))
         .bind(key)
+        .bind(node.unwrap_or_default())
         .fetch_one(&self.pool)
         .await?;
         if pinned == key {
@@ -157,39 +177,53 @@ impl Store {
         }
         sqlx::query(
             "UPDATE ssh_host_keys SET offered = $3, offered_at = now()
-             WHERE address = $1 AND port = $2 AND offered IS DISTINCT FROM $3",
+             WHERE address = $1 AND port = $2 AND node = $4 AND offered IS DISTINCT FROM $3",
         )
         .bind(address)
         .bind(i32::from(port))
         .bind(key)
+        .bind(node.unwrap_or_default())
         .execute(&self.pool)
         .await?;
         Ok(false)
     }
 
     /// Pins the offered key. `None` if no key was offered.
-    pub async fn accept_host_key(&self, address: &str, port: u16) -> Result<Option<HostKey>> {
+    pub async fn accept_host_key(
+        &self,
+        node: Option<&str>,
+        address: &str,
+        port: u16,
+    ) -> Result<Option<HostKey>> {
         let sql = format!(
             "UPDATE ssh_host_keys SET key = offered, pinned = now(), offered = NULL,
                  offered_at = NULL
-             WHERE address = $1 AND port = $2 AND offered IS NOT NULL
+             WHERE address = $1 AND port = $2 AND node = $3 AND offered IS NOT NULL
              RETURNING {HOST_KEY_COLUMNS}"
         );
         let row: Option<HostKeyRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(address)
             .bind(i32::from(port))
+            .bind(node.unwrap_or_default())
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(host_key))
     }
 
     /// Forgets the host's key: the next one is pinned. `false` if none was.
-    pub async fn forget_host_key(&self, address: &str, port: u16) -> Result<bool> {
-        let done = sqlx::query("DELETE FROM ssh_host_keys WHERE address = $1 AND port = $2")
-            .bind(address)
-            .bind(i32::from(port))
-            .execute(&self.pool)
-            .await?;
+    pub async fn forget_host_key(
+        &self,
+        node: Option<&str>,
+        address: &str,
+        port: u16,
+    ) -> Result<bool> {
+        let done =
+            sqlx::query("DELETE FROM ssh_host_keys WHERE address = $1 AND port = $2 AND node = $3")
+                .bind(address)
+                .bind(i32::from(port))
+                .bind(node.unwrap_or_default())
+                .execute(&self.pool)
+                .await?;
         Ok(done.rows_affected() > 0)
     }
 }
