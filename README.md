@@ -90,6 +90,9 @@ set it, and every alert to the rule that sent it.
   containers and adds them as hosts with one click.
 - **Remote checks over SSH** with encrypted secrets, pinned host keys and
   automatic script copies.
+- **Other sites:** a node at each site runs the checks there and reports
+  to a central hub. The site needs no open ports, checks go on while the
+  connection is down, and everything is configured on the hub.
 - **Alerting:** SOFT and HARD states with retries, host UP/DOWN, flap
   detection; email, webhooks, Slack, Microsoft Teams, Telegram, ntfy,
   Gotify, PagerDuty, Jira and scripts; reminders, escalations,
@@ -115,12 +118,12 @@ set it, and every alert to the rule that sent it.
 
 ## Status
 
-Watcher is in early development. A single instance monitors your
-network today; see [what works today](docs/introduction.md#what-works-today).
+Watcher is in early development. Today it runs as a single server, or as
+a hub with nodes at other sites; see
+[what works today](docs/introduction.md#what-works-today).
 
-Coming next: checks on remote nodes that report to a central hub (nodes
-can already join a hub and stay connected), repairing data in graphs, and
-native checks for IBM i, AIX, HMC and MQ.
+Coming next: alerts when a node or its connection is down, repairing data
+in graphs, and native checks for IBM i, AIX, HMC and MQ.
 
 ## Getting started
 

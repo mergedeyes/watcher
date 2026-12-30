@@ -33,7 +33,7 @@ entry in a list. Each host needs a unique `name`.
 | `ssh` | from the host groups | Login for [checks over SSH](../guides/ssh.md): `{ user, secret, port }`. See [ssh](#ssh). |
 | `proxmox` | from the host groups | For a Proxmox VE server: the API login, `{ secret, fingerprint, port, verify, discover }`. For a VM or container on one: `{ host, vmid }`. See [proxmox](#proxmox). |
 | `enabled` | `true` | `false`: the host is not monitored. |
-| `node` | `local` | The [node](../guides/nodes.md) at the host's site. The Nodes page lists the host under it. `local` means this Watcher itself, the same as no `node`. *Not yet:* the node doesn't run the host's checks; the hub still does. |
+| `node` | `local` | The [node](../guides/nodes.md) at the host's site, which runs its checks. Passive services stay on the hub. `local` means this Watcher itself, the same as no `node`. |
 | `service.<name>` | | A host service: settings of one service on this host only. See [Host services](#host-services). |
 
 ## Examples

@@ -29,7 +29,8 @@ curl -H "Authorization: Bearer $T" http://127.0.0.1:8080/api/v1/services?problem
 ```
 
 Errors come as `{"error": "..."}` with status 400, 401, 403, 404, 409, 422,
-423, or 503 (the endpoint needs a database).
+423, or 503 (the endpoint needs a database, or a node that isn't
+connected).
 
 Requests with a session cookie that change something need a matching
 `Origin` header.
@@ -43,8 +44,8 @@ Requests with a session cookie that change something need a matching
 | `GET hosts/{host}` | One host with its services, and its host check apart as `check`. Lists and totals of services (`services`, `summary`, `groups`, `names`) leave host checks out; they count as their hosts. |
 | `GET services` | Services; filters below. |
 | `GET services/{host}/{service}` | One service with its last result. |
-| `POST services/{host}/{service}/result` | Submit a result for a passive service. |
-| `POST services/{host}/{service}/run` | Run the service's command once. The result is shown, not recorded. |
+| `POST services/{host}/{service}/result` | Submit a result for a passive service. 400 for a service that a [node](../guides/nodes.md) checks. |
+| `POST services/{host}/{service}/run` | Run the service's command once. The result is shown, not recorded. For a host with a [node](../guides/nodes.md), it runs on the node; 503 if that isn't connected. |
 | `GET groups` | Host groups, service groups and downtime groups, with the number of hosts and services in each state. |
 | `GET summary` | The number of hosts and services in each state, and how many problems are unhandled. |
 | `GET names` | All host names, contact names and service names (`hosts`, `contacts`, `services`), for suggestions. `host=`, `hostgroup=`: only the services on that host or the hosts of that group. `graphs=true`: only services with graphs on. |
@@ -172,10 +173,10 @@ curl -X POST -H "Authorization: Bearer $T" -H 'content-type: application/json' \
 | `GET flags` | Acknowledgements, muted services, services with checks off. |
 | `GET downtimes` | Downtimes that haven't ended, and the windows of downtime groups. |
 | `DELETE downtimes/{id}` | End or cancel a downtime. |
-| `GET process` | Process info: version, running time, global switches, scheduler, results per minute. |
+| `GET process` | Process info: version, running time, global switches, scheduler, results per minute. In `scheduler`, `on_nodes` is the number of checks that nodes run; the other numbers are the hub's own checks. |
 | `PUT process` | `{"notifications": bool, "checks": bool}`: the global switches. Admins only. |
-| `GET scheduler` | The scheduling queue, soonest first. `limit` limits the number of entries. |
-| `POST run-check` | `{"command", "shell", "format", "timeout"}`: run a command like `watcher run-check`. Admins only. |
+| `GET scheduler` | The scheduling queue, soonest first, without the checks that nodes run. `limit` limits the number of entries. |
+| `POST run-check` | `{"command", "shell", "format", "timeout"}`: run a command like `watcher run-check`, always on this server. Admins only. |
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $T" -H 'content-type: application/json' \
@@ -282,16 +283,16 @@ curl -X POST -H "Authorization: Bearer $T" -H 'content-type: application/json' \
 
 ## SSH
 
-Admins only. The values of secrets never leave the server.
+Admins only. The API never returns the values of secrets.
 
 | Method and path | Description |
 |---|---|
 | `GET ssh/secrets` | Name, kind (`key`, `password` or `token`), public key, fingerprint, token ID, and the hosts using each secret (over SSH, or as `proxmox.secret`). |
 | `POST ssh/secrets` | Create a secret, see below. `"replace": true` overwrites one of the same name. |
 | `DELETE ssh/secrets/{name}` | Delete a secret. |
-| `GET ssh/hostkeys` | Stored host keys, and keys that changed (`offered`). |
-| `POST ssh/hostkeys/{address}/{port}/accept` | Accept a changed host key. |
-| `DELETE ssh/hostkeys/{address}/{port}` | Forget a host key; the next key seen is stored. |
+| `GET ssh/hostkeys` | Stored host keys, and keys that changed (`offered`). `node`: the node that connects to the host, `null` for the hub. |
+| `POST ssh/hostkeys/{address}/{port}/accept` | Accept a changed host key. `?node=NAME` for a key with a `node`. |
+| `DELETE ssh/hostkeys/{address}/{port}` | Forget a host key; the next key seen is stored. `?node=NAME` as above. |
 
 Bodies for `POST ssh/secrets`:
 
@@ -317,7 +318,7 @@ VMs and containers they found; see
 
 | Method and path | Description |
 |---|---|
-| `GET discovery` | Each Proxmox VE host with discovery: `name`, `url`, `file` (where accepted hosts go), `last_run`, `error`, `running`, and `guests`: `vmid`, `kind` (`qemu` or `lxc`), `name`, `node`, `running`, `address`, `ignored`, `host` (the host it was added as). |
+| `GET discovery` | Each Proxmox VE host with discovery: `name`, `url`, `node` (the node that asks, `null` for the hub), `file` (where accepted hosts go), `last_run`, `error`, `running`, and `guests`: `vmid`, `kind` (`qemu` or `lxc`), `name`, `node`, `running`, `address`, `ignored`, `host` (the host it was added as). |
 | `POST discovery/{name}/run` | Ask the API now. |
 | `POST discovery/{name}/accept` | Add guests as hosts, like `config/apply`: `{"vmids": [100, 101]}`. |
 | `POST discovery/{name}/remove` | Remove the hosts of guests; they are offered again. Same body. |
