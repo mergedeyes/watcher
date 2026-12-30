@@ -42,6 +42,7 @@ message NodeMessage {
     Results results = 2;
     CheckRun check_run = 3;
     HostKey host_key = 4;
+    Guests guests = 5;
   }
 }
 
@@ -62,6 +63,7 @@ message HubMessage {
     RunNow run_now = 5;
     RunCheck run_check = 6;
     Vault vault = 7;
+    FindGuests find_guests = 8;
   }
 }
 
@@ -338,4 +340,32 @@ message StoredVault {
   Vault vault = 1;
   // Pinned by the node; not in the hub's list yet.
   repeated HostKey new_host_keys = 2;
+}
+
+// Ask a Proxmox VE API for its VMs and containers (discovery).
+message FindGuests {
+  // Comes back in Guests.
+  uint64 id = 1;
+  string address = 2;
+  // `vmid` is not used.
+  Proxmox proxmox = 3;
+}
+
+message Guests {
+  uint64 id = 1;
+  repeated Guest guests = 2;
+  // Set instead of `guests`: why it didn't work.
+  string problem = 3;
+}
+
+// A VM or container.
+message Guest {
+  uint32 vmid = 1;
+  string name = 2;
+  // `qemu` or `lxc`.
+  string kind = 3;
+  // The Proxmox VE node it is on.
+  string node = 4;
+  bool running = 5;
+  optional string address = 6;
 }

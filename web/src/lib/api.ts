@@ -422,6 +422,8 @@ export interface Discovery {
 	name: string;
 	/** The API it asks. */
 	url: string;
+	/** The node that asks; null: the hub. */
+	node: string | null;
 	/** Seconds. */
 	interval: number;
 	/** Where accepted hosts go, relative to conf_dir. */

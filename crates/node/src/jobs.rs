@@ -130,6 +130,19 @@ fn builtin(b: proto::Builtin) -> Result<Builtin, String> {
     Builtin::with_proxmox(&b.name, &b.address, &b.vars, settings.as_ref())
 }
 
+/// The API that discovery asks.
+pub(crate) fn connection(find: proto::FindGuests) -> Result<proxmox::Connection, String> {
+    let p = find.proxmox.ok_or("the hub sent no Proxmox VE settings")?;
+    let fingerprint = p.fingerprint.as_deref();
+    proxmox::Connection::new(
+        &find.address,
+        port(p.port),
+        &p.secret,
+        fingerprint,
+        p.verify,
+    )
+}
+
 /// Ports are `uint32` on the wire, since protobuf has nothing smaller; the
 /// hub only sends valid ones.
 fn port(port: u32) -> u16 {

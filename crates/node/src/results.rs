@@ -2,6 +2,7 @@
 
 use watcher_core::{Format, MetricResult, State, StateType, Termination};
 use watcher_exec::Execution;
+use watcher_exec::builtin::proxmox::Guest;
 use watcher_proto as proto;
 use watcher_store::Record;
 
@@ -53,6 +54,27 @@ pub(crate) fn check_run(id: u64, ran: Execution) -> proto::CheckRun {
         stdout: ran.output.stdout,
         stderr: ran.output.stderr,
         duration_ns: u64::try_from(ran.duration.as_nanos()).unwrap_or(u64::MAX),
+    }
+}
+
+/// What discovery found, or why it couldn't look.
+pub(crate) fn guests(id: u64, found: Result<Vec<Guest>, String>) -> proto::Guests {
+    let (guests, problem) = match found {
+        Ok(guests) => (guests, String::new()),
+        Err(problem) => (Vec::new(), problem),
+    };
+    let guests = guests.into_iter().map(|g| proto::Guest {
+        vmid: g.vmid,
+        name: g.name,
+        kind: g.kind,
+        node: g.node,
+        running: g.running,
+        address: g.address,
+    });
+    proto::Guests {
+        id,
+        guests: guests.collect(),
+        problem,
     }
 }
 

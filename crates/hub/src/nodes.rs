@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
-use watcher_proto::{CheckRun, HubMessage, Job, JoinToken, RunCheck, RunNow, hub_message};
+use watcher_proto::{
+    CheckRun, FindGuests, Guest, Guests, HubMessage, Job, JoinToken, Proxmox, RunCheck, RunNow,
+    hub_message,
+};
 use watcher_store::Store;
 
 type Shared = State<Arc<Hub>>;
@@ -48,29 +51,38 @@ struct Session {
 #[derive(Clone)]
 pub(crate) struct Line {
     tx: mpsc::Sender<Result<HubMessage, Status>>,
-    /// Who waits for the output of a check run, by its id.
-    runs: Arc<Mutex<HashMap<u64, oneshot::Sender<CheckRun>>>>,
+    /// Who waits for an answer, by its id.
+    asked: Arc<Mutex<HashMap<u64, oneshot::Sender<Answer>>>>,
+}
+
+/// What a node answers.
+pub(crate) enum Answer {
+    Run(CheckRun),
+    Guests(Guests),
 }
 
 impl Line {
     pub(crate) fn new(tx: mpsc::Sender<Result<HubMessage, Status>>) -> Self {
         Line {
             tx,
-            runs: Arc::default(),
+            asked: Arc::default(),
         }
     }
 
-    /// Hands the output of a check run to whoever waits for it.
-    pub(crate) fn ran(&self, run: CheckRun) {
-        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(waiting) = runs.remove(&run.id) {
-            let _ = waiting.send(run);
+    /// Hands an answer to whoever waits for it.
+    pub(crate) fn answered(&self, id: u64, answer: Answer) {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiting) = asked.remove(&id) {
+            let _ = waiting.send(answer);
         }
     }
 }
 
 /// How long a node may take to answer beyond the timeout of the check.
 const ANSWER: Duration = Duration::from_secs(15);
+/// How long a node may take to list the guests of a cluster: it asks for the
+/// address of each running one.
+const FIND_GUESTS: Duration = Duration::from_secs(300);
 
 /// The nodes connected right now.
 #[derive(Default)]
@@ -163,19 +175,55 @@ impl Registry {
     /// Has node `name` run `job` once, for its output.
     pub(crate) async fn run_check(&self, name: &str, job: Job) -> Result<CheckRun, String> {
         let limit = Duration::from_millis(job.timeout_ms).saturating_add(ANSWER);
+        let ask = |id| hub_message::Kind::RunCheck(RunCheck { id, job: Some(job) });
+        match self.ask(name, limit, ask).await? {
+            Answer::Run(run) => Ok(run),
+            Answer::Guests(_) => Err(format!("node {name} answered something else")),
+        }
+    }
+
+    /// Has node `name` ask the Proxmox VE API at `address` for its guests.
+    pub(crate) async fn find_guests(
+        &self,
+        name: &str,
+        address: String,
+        proxmox: Proxmox,
+    ) -> Result<Vec<Guest>, String> {
+        let ask = |id| {
+            hub_message::Kind::FindGuests(FindGuests {
+                id,
+                address,
+                proxmox: Some(proxmox),
+            })
+        };
+        match self.ask(name, FIND_GUESTS, ask).await? {
+            Answer::Guests(found) if found.problem.is_empty() => Ok(found.guests),
+            Answer::Guests(found) => Err(found.problem),
+            Answer::Run(_) => Err(format!("node {name} answered something else")),
+        }
+    }
+
+    /// Sends node `name` the message that `ask` makes with an id, and waits
+    /// for the answer with the same id.
+    async fn ask(
+        &self,
+        name: &str,
+        limit: Duration,
+        ask: impl FnOnce(u64) -> hub_message::Kind,
+    ) -> Result<Answer, String> {
         let (reply, answer) = oneshot::channel();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let message = HubMessage {
-            kind: Some(hub_message::Kind::RunCheck(RunCheck { id, job: Some(job) })),
+            kind: Some(ask(id)),
         };
         let line = self.line(name)?;
         {
-            let mut runs = line.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut asked = line.asked.lock().unwrap_or_else(|e| e.into_inner());
             // Also forgets those that gave up waiting.
-            runs.retain(|_, waiting| !waiting.is_closed());
-            runs.insert(id, reply);
+            asked.retain(|_, waiting| !waiting.is_closed());
+            asked.insert(id, reply);
         }
-        let run = async move {
+        let answered = async move {
             let sent = line.tx.send(Ok(message)).await;
             // Not held while waiting, so that the end of the session ends
             // the wait.
@@ -185,11 +233,15 @@ impl Registry {
                 Err(_) => None,
             }
         };
-        match tokio::time::timeout(limit, run).await {
-            Ok(Some(run)) => Ok(run),
+        match tokio::time::timeout(limit, answered).await {
+            Ok(Some(answer)) => Ok(answer),
             Ok(None) => Err(format!("node {name} disconnected")),
             Err(_) => Err(format!("node {name} did not answer")),
         }
+    }
+
+    pub(crate) fn is_connected(&self, name: &str) -> bool {
+        self.lock().contains_key(name)
     }
 
     /// Connected nodes and since when.
@@ -439,7 +491,7 @@ mod tests {
             stdout: "OK".into(),
             ..Default::default()
         };
-        line.ran(answer.clone());
+        line.answered(run.id, Answer::Run(answer.clone()));
         assert_eq!(first.await.unwrap(), Ok(answer));
 
         // The node goes before it answers.

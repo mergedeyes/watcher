@@ -5,7 +5,7 @@ use crate::Hub;
 use crate::node_config::node_config;
 use crate::node_results::{Intake, NodeResults, source, store as store_results};
 use crate::node_vault;
-use crate::nodes::{Line, NodeLink};
+use crate::nodes::{Answer, Line, NodeLink};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -137,7 +137,10 @@ async fn receive(
                     return;
                 }
             }
-            Some(node_message::Kind::CheckRun(run)) => line.ran(run),
+            Some(node_message::Kind::CheckRun(run)) => line.answered(run.id, Answer::Run(run)),
+            Some(node_message::Kind::Guests(found)) => {
+                line.answered(found.id, Answer::Guests(found));
+            }
             Some(node_message::Kind::HostKey(key)) => {
                 let _ = host_keys.send(key);
             }
@@ -176,7 +179,7 @@ async fn send_updates(hub: &Hub, name: &str, tx: &mpsc::Sender<Result<HubMessage
         }
         let mut again = LOOK_AGAIN;
         if let Some(store) = store {
-            match node_vault::vault(store, name, &checks.jobs).await {
+            match node_vault::vault(store, &config, name, &checks.jobs).await {
                 Ok(new) if vault.as_ref() == Some(&new) => {}
                 Ok(new) => {
                     if !send(hub_message::Kind::Vault(new.clone())).await {

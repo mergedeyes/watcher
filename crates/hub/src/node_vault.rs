@@ -16,9 +16,13 @@ use watcher_proto::job::Command;
 /// Before a host key that couldn't be stored is tried again.
 const RETRY: Duration = Duration::from_secs(5);
 
-/// The secrets that `jobs` name.
-fn secrets(jobs: &[proto::Job]) -> BTreeSet<&str> {
-    let mut names = BTreeSet::new();
+/// The secrets that `jobs` name, and those of discoveries on `node`.
+fn secrets<'a>(config: &'a Config, node: &str, jobs: &'a [proto::Job]) -> BTreeSet<&'a str> {
+    let discoveries = config.discoveries.iter();
+    let mut names: BTreeSet<&str> = discoveries
+        .filter(|d| d.node.as_deref() == Some(node))
+        .map(|d| d.connection.secret.as_str())
+        .collect();
     for job in jobs {
         if let Some(remote) = &job.remote {
             names.insert(remote.secret.as_str());
@@ -32,16 +36,17 @@ fn secrets(jobs: &[proto::Job]) -> BTreeSet<&str> {
     names
 }
 
-/// The vault for the checks `jobs` of `node`; fails when the database does.
+/// The vault for `node`, which runs `jobs`; fails when the database does.
 /// A secret that is missing or can't be read goes along with the reason, so
 /// that the check says the same as it would on the hub.
 pub(crate) async fn vault(
     vault: &StoreVault,
+    config: &Config,
     node: &str,
     jobs: &[proto::Job],
 ) -> watcher_store::Result<proto::Vault> {
     let mut found = Vec::new();
-    for name in secrets(jobs) {
+    for name in secrets(config, node, jobs) {
         let row = vault.store().secret(name).await?;
         let credential = vault.unseal(name, row);
         let read = credential.and_then(|c| Ok((c.kind(), c.to_bytes()?)));
@@ -156,6 +161,13 @@ host_check = false
 services = ["proxmox-node"]
 
 [[host]]
+name = "pve-discovery"
+address = "192.0.2.6"
+node = "site-a"
+proxmox = { secret = "token-discovery", discover = true }
+host_check = false
+
+[[host]]
 name = "central"
 address = "192.0.2.4"
 ssh = { user = "monitor", secret = "key-hub" }
@@ -176,7 +188,10 @@ services = ["load"]
         let config = loaded.unwrap_or_else(|e| panic!("{e:?}")).config;
 
         let jobs = crate::node_config::node_config(&config, "site-a").jobs;
-        assert_eq!(secrets(&jobs), BTreeSet::from(["key-a", "token-a"]));
+        assert_eq!(
+            secrets(&config, "site-a", &jobs),
+            BTreeSet::from(["key-a", "token-a", "token-discovery"])
+        );
 
         // Host keys count only for where the node logs in.
         assert!(connects(&config, "site-a", "192.0.2.1", 2222));

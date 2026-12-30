@@ -346,6 +346,8 @@ pub struct Discovery {
     /// The Proxmox VE host.
     pub name: String,
     pub connection: watcher_exec::builtin::proxmox::Connection,
+    /// The host's node, which reaches the API; `None`: the hub does.
+    pub node: Option<String>,
     pub interval: Duration,
     pub origin: Origin,
 }

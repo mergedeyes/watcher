@@ -3,7 +3,7 @@
 
 use crate::ssh::remote;
 use std::time::Duration;
-use watcher_config::{Config, Service, proxmox_target};
+use watcher_config::{Config, Host, Service, proxmox_target};
 use watcher_core::Format;
 use watcher_exec::builtin::proxmox;
 use watcher_exec::{Builtin, CommandLine};
@@ -88,19 +88,10 @@ fn builtin(config: &Config, service: &Service, check: &Builtin) -> proto::Builti
     let name = check.name();
     let proxmox = proxmox::NAMES
         .contains(&name)
-        .then(|| proxmox_target(config, host))
+        .then(|| proxmox_api(config, host))
         .flatten();
     let (address, proxmox) = match proxmox {
-        Some((api, s)) => (
-            api,
-            Some(proto::Proxmox {
-                secret: s.secret,
-                port: s.port.into(),
-                fingerprint: s.fingerprint,
-                verify: s.verify,
-                vmid: s.vmid,
-            }),
-        ),
+        Some((api, settings)) => (api, Some(settings)),
         None => (host.address.clone(), None),
     };
     proto::Builtin {
@@ -109,6 +100,19 @@ fn builtin(config: &Config, service: &Service, check: &Builtin) -> proto::Builti
         vars: service.vars.clone(),
         proxmox,
     }
+}
+
+/// The Proxmox VE API of `host`: its address and how to log in.
+pub(crate) fn proxmox_api(config: &Config, host: &Host) -> Option<(String, proto::Proxmox)> {
+    let (address, s) = proxmox_target(config, host)?;
+    let settings = proto::Proxmox {
+        secret: s.secret,
+        port: s.port.into(),
+        fingerprint: s.fingerprint,
+        verify: s.verify,
+        vmid: s.vmid,
+    };
+    Some((address, settings))
 }
 
 fn ms(d: Duration) -> u64 {

@@ -634,6 +634,154 @@ services = ["app"]
     }
 }
 
+/// A Proxmox VE API with one running and one stopped guest, for the token
+/// `watcher@pve!mon=token-secret`. Returns its port.
+async fn proxmox_api() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["pve.test".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls_pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                loop {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match tls.read_u8().await {
+                            Ok(byte) => head.push(byte),
+                            Err(_) => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let (code, data) = if !head.contains("PVEAPIToken=watcher@pve!mon=token-secret")
+                    {
+                        (401, json!(null))
+                    } else if head.contains("/cluster/resources") {
+                        let guests = json!([
+                            { "vmid": 100, "type": "lxc", "node": "pve", "name": "web", "status": "running" },
+                            { "vmid": 101, "type": "qemu", "node": "pve", "name": "db", "status": "stopped" },
+                        ]);
+                        (200, guests)
+                    } else {
+                        (
+                            200,
+                            json!([{ "name": "eth0", "ip-addresses": [{ "ip-address": "192.0.2.71" }] }]),
+                        )
+                    };
+                    let body = json!({ "data": data }).to_string();
+                    let answer = format!(
+                        "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if tls.write_all(answer.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn discovery_goes_through_the_node() {
+    let Some(url) = database("discovery").await else {
+        eprintln!("skipped: set WATCHER_TEST_POSTGRES_URL");
+        return;
+    };
+    let port = proxmox_api().await;
+    let store = Arc::new(Store::connect(&url).await.unwrap());
+    let (hub_dir, node_dir) = (temp_dir("discovery-hub"), temp_dir("discovery-node"));
+    let ca = Arc::new(Ca::open_or_create(&hub_dir).unwrap());
+    // No check uses the token: the node gets it for discovery alone.
+    let config = config(&format!(
+        r#"
+[[host]]
+name = "pve1"
+address = "127.0.0.1"
+node = "site-a"
+proxmox = {{ secret = "pve", port = {port}, verify = false, discover = true }}
+host_check = false
+"#
+    ));
+    let Running {
+        hub,
+        hub_url,
+        live: _live,
+        ..
+    } = start_hub(config, &store, &ca, 0).await;
+    let vault = Arc::new(StoreVault::new(store.clone(), hub_dir.clone()));
+    // The hub could reach the API itself here, but must not.
+    let pool = Pool::unavailable("only the node may ask");
+    hub.enable_ssh(Arc::new(pool), Some(vault));
+    let secret = json!({
+        "name": "pve", "kind": "token", "token_id": "watcher@pve!mon", "token": "token-secret",
+    });
+    let (status, body) = call(&hub, "POST", "/api/v1/ssh/secrets", Some(secret)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (token, _) = new_join_token(&store, &ca, "site-a", false).await.unwrap();
+    watcher_node::join(&hub_url, &token, &node_dir)
+        .await
+        .unwrap();
+
+    // Waits for a run that leads to `found`.
+    let discovery = async |found: fn(&Value) -> bool| {
+        let mut last = Value::Null;
+        for _ in 0..600 {
+            let (_, list) = call(&hub, "GET", "/api/v1/discovery", None).await;
+            if found(&list[0]) {
+                return list[0].clone();
+            }
+            last = list;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("discovery never got there: {last}");
+    };
+    tokio::spawn(watcher_hub::discovery::run(hub.clone()));
+    let away = discovery(|d| !d["error"].is_null()).await;
+    assert_eq!(away["error"], "node site-a is not connected");
+    assert_eq!(away["node"], "site-a");
+    assert!(away["last_run"].is_null());
+
+    // It doesn't wait for the next interval once the node is there.
+    let (_events, node) = start(&hub_url, &node_dir);
+    let found = discovery(|d| d["guests"].as_array().is_some_and(|g| !g.is_empty())).await;
+    let guests = found["guests"].as_array().unwrap();
+    assert_eq!(guests.len(), 2, "{found}");
+    assert_eq!(
+        (&guests[0]["name"], &guests[0]["address"]),
+        (&json!("web"), &json!("192.0.2.71"))
+    );
+    assert_eq!(
+        (&guests[1]["running"], &guests[1]["address"]),
+        (&json!(false), &Value::Null)
+    );
+    node.abort();
+    for dir in [hub_dir, node_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// What a node makes of its jobs is what the hub would run itself: any
 /// setting lost on the way shows up here.
 #[test]

@@ -1926,6 +1926,7 @@ impl<'a> Compiler<'a> {
                 Ok(connection) => config.discoveries.push(crate::Discovery {
                     name: host.name.clone(),
                     connection,
+                    node: host.node.clone(),
                     interval: crate::Discovery::DEFAULT_INTERVAL,
                     origin: host.origin.clone(),
                 }),

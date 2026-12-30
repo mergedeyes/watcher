@@ -46,8 +46,8 @@ use watcher_exec::scheduler::{Control, Event, schedule};
 use watcher_exec::ssh::{self, Pool};
 use watcher_proto::link_client::LinkClient;
 use watcher_proto::{
-    Config, HUB_NAME, Hello, HubMessage, JoinRequest, JoinToken, NodeMessage, Pause, RunCheck,
-    fingerprint, hub_address, hub_message, hub_url, node_message,
+    Config, FindGuests, HUB_NAME, Hello, HubMessage, JoinRequest, JoinToken, NodeMessage, Pause,
+    RunCheck, fingerprint, hub_address, hub_message, hub_url, node_message,
 };
 use watcher_store::Record;
 
@@ -80,6 +80,9 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Waits between connection attempts: doubling from the first to the last.
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(60);
+
+/// How long each request of a discovery may take, as on the hub.
+const API_WAIT: Duration = Duration::from_secs(15);
 
 /// How a node runs.
 pub struct Settings {
@@ -307,6 +310,20 @@ impl Node<'_> {
             let _ = tx.send(NodeMessage { kind }).await;
         });
     }
+
+    /// Asks a Proxmox VE API for its guests, for the hub's discovery.
+    fn find_guests(&self, find: FindGuests, tx: &mpsc::Sender<NodeMessage>) {
+        let (pool, tx) = (self.pool.clone(), tx.clone());
+        tokio::spawn(async move {
+            let id = find.id;
+            let found = match jobs::connection(find) {
+                Ok(api) => api.guests(&pool, API_WAIT).await,
+                Err(why) => Err(why),
+            };
+            let kind = Some(node_message::Kind::Guests(results::guests(id, found)));
+            let _ = tx.send(NodeMessage { kind }).await;
+        });
+    }
 }
 
 /// The TLS settings for a session, from the files of `join`.
@@ -409,6 +426,7 @@ async fn receive(
                 node.control(Control::RunNow(now.services)).await?;
             }
             Some(hub_message::Kind::RunCheck(run)) => node.run_check(run, tx),
+            Some(hub_message::Kind::FindGuests(find)) => node.find_guests(find, tx),
             // A newer hub may send more than this version knows.
             Some(hub_message::Kind::Welcome(_)) | None => {}
         }

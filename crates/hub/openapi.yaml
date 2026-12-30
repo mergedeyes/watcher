@@ -884,8 +884,8 @@ paths:
       summary: Add guests as hosts (admins)
       description: >
         Writes each guest as a `[[host]]` to `discovered/<name>.toml`, with
-        `proxmox = { host, vmid }` and the service `proxmox-guest`, and
-        reloads, like `POST config/apply`. The host is named after the
+        `proxmox = { host, vmid }`, the `node` of its Proxmox VE host and
+        the service `proxmox-guest`, and reloads, like `POST config/apply`. The host is named after the
         guest, or `<name>-<vmid>` if that name is taken.
       parameters: [{ $ref: "#/components/parameters/lease" }]
       requestBody: { $ref: "#/components/requestBodies/Guests" }
@@ -1427,6 +1427,7 @@ components:
       properties:
         name: { type: string, description: The Proxmox VE host }
         url: { type: string, description: The API it asks, example: "https://192.0.2.10:8006" }
+        node: { type: [string, "null"], description: "The node that asks; null: the hub" }
         interval: { type: integer, description: Seconds }
         file: { type: string, description: "Where accepted hosts go, relative to conf_dir", example: discovered/pve1.toml }
         last_run: { oneOf: [{ $ref: "#/components/schemas/Time" }, { type: "null" }] }
