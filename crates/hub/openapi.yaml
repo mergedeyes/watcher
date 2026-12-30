@@ -495,7 +495,7 @@ paths:
         the rows a page shows. Lists showing a page fetch it again when the
         summary's `generation` changes.
       parameters:
-        - { name: watch, in: query, description: Only results set with PUT /stream/{id}, schema: { type: boolean } }
+        - { name: watch, in: query, description: "Only results set with PUT /stream/{id}", schema: { type: boolean } }
       responses:
         "200":
           description: Event stream
@@ -1024,13 +1024,13 @@ paths:
         nothing is written then).
       parameters:
         - { name: path, in: query, description: "New objects: file, e.g. hosts/web.toml", schema: { type: string } }
+        - { $ref: "#/components/parameters/lease" }
       requestBody:
         required: true
         content:
           application/json:
             schema: { type: object }
             example: { address: 10.0.0.7, groups: [linux], services: [http] }
-        - { $ref: "#/components/parameters/lease" }
       responses:
         "200": { description: Applied; changes and warnings }
         "422": { description: Invalid; diagnostics }
