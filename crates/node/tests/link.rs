@@ -370,7 +370,8 @@ async fn a_node_runs_the_checks_of_its_hosts() {
         hub,
         hub_url,
         server,
-        ..
+        // Kept: the hub ends sessions once nobody takes in the results.
+        live: _live,
     } = start_hub(site_a("first"), &store, &ca, 0).await;
     let (token, _) = new_join_token(&store, &ca, "site-a", false).await.unwrap();
     watcher_node::join(&hub_url, &token, &node_dir)
